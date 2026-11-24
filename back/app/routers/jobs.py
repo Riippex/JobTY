@@ -15,11 +15,29 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.database import get_db
 from app.models.db import Job, Profile
 from app.models.job import (
+    ApplicationAttemptResponse,
+    JobApplyRequest,
+    JobApplyResponse,
+    JobApproveRequest,
     JobEvaluateRequest,
     JobEvaluateResponse,
     JobImportRequest,
+    JobMarkAppliedRequest,
+    JobReconcileRequest,
     JobResponse,
+    serialize_attempt,
     serialize_job,
+)
+from app.services.agent_runner import resolve_board_for_source
+from app.services.application_service import (
+    ApplicationConflictError,
+    ApplicationInputError,
+    approve_assisted_attempt,
+    execute_attempt,
+    get_executable_assisted_attempt,
+    list_job_attempts,
+    mark_job_manually_applied,
+    reconcile_unknown_attempt,
 )
 from app.services.job_scorer import evaluate_job
 from app.services.job_store import upsert_vacancy
@@ -161,3 +179,159 @@ async def evaluate_job_endpoint(
         )
 
     return JobEvaluateResponse(job=serialize_job(evaluated), cached=cached)
+
+
+@router.get("/{job_id}/attempts", response_model=list[ApplicationAttemptResponse])
+async def get_job_attempts(
+    job_id: int,
+    profile: str = Query(..., min_length=1, description="Profile name"),
+    db: AsyncSession = Depends(get_db),
+) -> list[ApplicationAttemptResponse]:
+    """Return durable application attempts for *job_id* scoped strictly to *profile*."""
+    profile_row = await _get_profile_or_404(profile, db)
+    job = await _get_scoped_job_or_404(job_id, profile_row, db)
+    attempts = await list_job_attempts(job.id, profile_row.id, db)
+    return [serialize_attempt(a) for a in attempts]
+
+
+@router.post("/{job_id}/approve", response_model=ApplicationAttemptResponse)
+async def approve_job_application(
+    job_id: int,
+    profile: str = Query(..., min_length=1, description="Profile name"),
+    payload: JobApproveRequest | None = Body(default=None),
+    db: AsyncSession = Depends(get_db),
+) -> ApplicationAttemptResponse:
+    """Bind assisted approval to current vacancy, parsed CV, and candidate answers."""
+    profile_row = await _get_profile_or_404(profile, db)
+    job = await _get_scoped_job_or_404(job_id, profile_row, db)
+
+    req = payload or JobApproveRequest()
+    try:
+        attempt = await approve_assisted_attempt(
+            db,
+            job,
+            profile_row,
+            answers=req.answers,
+            attempt_id=req.attempt_id,
+        )
+    except ApplicationInputError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail=str(exc),
+        ) from exc
+    except ApplicationConflictError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=str(exc),
+        ) from exc
+
+    return serialize_attempt(attempt)
+
+
+@router.post("/{job_id}/apply", response_model=JobApplyResponse)
+async def apply_approved_job(
+    job_id: int,
+    profile: str = Query(..., min_length=1, description="Profile name"),
+    payload: JobApplyRequest | None = Body(default=None),
+    db: AsyncSession = Depends(get_db),
+) -> JobApplyResponse:
+    """Execute an approved assisted application attempt idempotently."""
+    profile_row = await _get_profile_or_404(profile, db)
+    job = await _get_scoped_job_or_404(job_id, profile_row, db)
+    req = payload or JobApplyRequest()
+
+    try:
+        attempt = await get_executable_assisted_attempt(
+            db,
+            job,
+            profile_row,
+            attempt_id=req.attempt_id,
+        )
+        board = resolve_board_for_source(job.source)
+        cv_path = f"data/profiles/{profile_row.name}/cv.pdf"
+        attempt, result, executed = await execute_attempt(
+            db,
+            job,
+            profile_row,
+            attempt,
+            board=board,
+            cv_path=cv_path,
+            profile_data=dict(profile_row.preferences or {}),
+            enforce_approval_freshness=True,
+        )
+    except ApplicationInputError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail=str(exc),
+        ) from exc
+    except ApplicationConflictError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=str(exc),
+        ) from exc
+
+    return JobApplyResponse(
+        job=serialize_job(job),
+        attempt=serialize_attempt(attempt),
+        outcome=result.outcome,
+        executed=executed,
+    )
+
+
+@router.post("/{job_id}/mark-applied", response_model=JobApplyResponse)
+async def mark_job_applied_manually(
+    job_id: int,
+    profile: str = Query(..., min_length=1, description="Profile name"),
+    payload: JobMarkAppliedRequest | None = Body(default=None),
+    db: AsyncSession = Depends(get_db),
+) -> JobApplyResponse:
+    """Record a user-reported manual application with distinct provenance."""
+    profile_row = await _get_profile_or_404(profile, db)
+    job = await _get_scoped_job_or_404(job_id, profile_row, db)
+    req = payload or JobMarkAppliedRequest()
+
+    updated_job, attempt = await mark_job_manually_applied(
+        db,
+        job,
+        profile_row,
+        note=req.note,
+    )
+    return JobApplyResponse(
+        job=serialize_job(updated_job),
+        attempt=serialize_attempt(attempt),
+        outcome="confirmed",
+        executed=True,
+    )
+
+
+@router.post("/{job_id}/reconcile", response_model=JobApplyResponse)
+async def reconcile_job_attempt(
+    job_id: int,
+    profile: str = Query(..., min_length=1, description="Profile name"),
+    payload: JobReconcileRequest = Body(...),
+    db: AsyncSession = Depends(get_db),
+) -> JobApplyResponse:
+    """Reconcile an uncertain ('unknown') submission attempt explicitly."""
+    profile_row = await _get_profile_or_404(profile, db)
+    job = await _get_scoped_job_or_404(job_id, profile_row, db)
+
+    try:
+        updated_job, attempt = await reconcile_unknown_attempt(
+            db,
+            job,
+            profile_row,
+            resolution=payload.resolution,
+            note=payload.note,
+        )
+    except ApplicationConflictError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=str(exc),
+        ) from exc
+
+    return JobApplyResponse(
+        job=serialize_job(updated_job),
+        attempt=serialize_attempt(attempt),
+        outcome=attempt.outcome or "failed",  # type: ignore[arg-type]
+        executed=True,
+    )

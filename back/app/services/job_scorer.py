@@ -124,6 +124,9 @@ def compute_evaluation_fingerprint(
     *,
     provider_name: str,
     model_name: str,
+    preferences_override: dict[str, Any] | None = None,
+    parsed_cv_override: dict[str, Any] | None = None,
+    cv_hash_override: str | None = None,
 ) -> str:
     """Compute a deterministic cache key sensitive to all evaluation inputs."""
     return _canonical_hash(
@@ -144,9 +147,9 @@ def compute_evaluation_fingerprint(
                 "salary_period": job.salary_period,
                 "salary_text": job.salary_text,
             },
-            "cv_hash": cv_cache.pdf_hash,
-            "parsed_cv": cv_cache.parsed_json or {},
-            "preferences": profile.preferences or {},
+            "cv_hash": cv_hash_override if cv_hash_override is not None else cv_cache.pdf_hash,
+            "parsed_cv": parsed_cv_override if parsed_cv_override is not None else (cv_cache.parsed_json or {}),
+            "preferences": preferences_override if preferences_override is not None else (profile.preferences or {}),
         }
     )
 
@@ -257,8 +260,15 @@ async def evaluate_job(
     *,
     threshold: int = 70,
     force: bool = False,
+    preferences_override: dict[str, Any] | None = None,
+    parsed_cv_override: dict[str, Any] | None = None,
+    cv_hash_override: str | None = None,
 ) -> tuple[Job, bool]:
     """Evaluate a persisted *job* for *profile* with deterministic filters and fingerprinted cache.
+
+    Optional ``*_override`` parameters allow an active ``AgentRun`` to evaluate
+    against its frozen candidate snapshot so concurrent profile/CV edits do not
+    silently mutate an in-flight run.
 
     Never returns fake 50/0 scores and never erases ``status='applied'`` history.
     Returns ``(updated_job, cached)``.
@@ -278,12 +288,25 @@ async def evaluate_job(
         await db.refresh(job)
         return job, False
 
-    # Load parsed CV — missing parsed CV is needs_profile, never score=50
-    cv_result = await db.execute(
-        select(CVCache).where(CVCache.profile_id == profile.id)
-    )
-    cv_cache = cv_result.scalar_one_or_none()
-    if cv_cache is None or not (cv_cache.parsed_json or {}).get("parsed"):
+    # Load parsed CV (or use frozen snapshot when provided by an active run)
+    if parsed_cv_override is not None:
+        cv_data = parsed_cv_override
+        cv_cache = CVCache(
+            profile_id=profile.id,
+            pdf_hash=cv_hash_override or "",
+            parsed_json=cv_data,
+            parsed_at=now,
+        )
+        has_parsed_cv = bool(cv_data.get("parsed"))
+    else:
+        cv_result = await db.execute(
+            select(CVCache).where(CVCache.profile_id == profile.id)
+        )
+        cv_cache = cv_result.scalar_one_or_none()
+        cv_data = (cv_cache.parsed_json or {}) if cv_cache is not None else {}
+        has_parsed_cv = bool(cv_cache is not None and cv_data.get("parsed"))
+
+    if not has_parsed_cv or cv_cache is None:
         logger.warning(
             "No parsed CV for profile '%s' — recording needs_profile for job id=%s",
             profile.name,
@@ -311,7 +334,8 @@ async def evaluate_job(
         await db.refresh(job)
         return job, False
 
-    preferences = JobPreferences.model_validate(profile.preferences or {})
+    effective_prefs = preferences_override if preferences_override is not None else (profile.preferences or {})
+    preferences = JobPreferences.model_validate(effective_prefs)
     reject_reasons, review_notes = check_deterministic_preferences(job, preferences)
 
     if reject_reasons:
@@ -321,6 +345,9 @@ async def evaluate_job(
             cv_cache,
             provider_name="deterministic",
             model_name="preferences",
+            preferences_override=effective_prefs,
+            parsed_cv_override=cv_data,
+            cv_hash_override=cv_cache.pdf_hash,
         )
         if (
             not force
@@ -375,6 +402,9 @@ async def evaluate_job(
         cv_cache,
         provider_name=provider_name,
         model_name=model_name,
+        preferences_override=effective_prefs,
+        parsed_cv_override=cv_data,
+        cv_hash_override=cv_cache.pdf_hash,
     )
 
     if (
@@ -386,7 +416,6 @@ async def evaluate_job(
         logger.debug("Evaluation cache hit for job id=%s profile=%s", job.id, profile.name)
         return job, True
 
-    cv_data = cv_cache.parsed_json
     cv_summary = (
         f"Summary: {cv_data.get('summary', 'N/A')}\n"
         f"Skills: {', '.join(cv_data.get('skills', []))}\n"

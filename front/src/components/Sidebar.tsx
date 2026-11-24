@@ -30,6 +30,10 @@ export default function Sidebar({
     running: "bg-green-500",
     stopping: "bg-yellow-500",
     stopped: "bg-neutral-400",
+    completed: "bg-green-400",
+    blocked: "bg-amber-500",
+    failed: "bg-red-500",
+    interrupted: "bg-orange-400",
     error: "bg-red-500",
   };
 
@@ -38,6 +42,10 @@ export default function Sidebar({
     running: "Running",
     stopping: "Stopping",
     stopped: "Stopped",
+    completed: "Completed",
+    blocked: "Blocked",
+    failed: "Failed",
+    interrupted: "Interrupted",
     error: "Error",
   };
 

@@ -3,7 +3,7 @@ from pathlib import Path
 
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 
-from app.migrations import run_migrations
+from app.migrations import reconcile_interrupted_state, run_migrations
 from app.models.db import Base
 
 DATABASE_URL = os.getenv("DATABASE_URL", "sqlite+aiosqlite:///./data/jobty.db")
@@ -42,3 +42,4 @@ async def init_db() -> None:
         await conn.run_sync(Base.metadata.create_all)
 
     await run_migrations(engine)
+    await reconcile_interrupted_state(engine)

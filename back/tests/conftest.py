@@ -95,18 +95,7 @@ class FakeJobBoard(BaseJobBoard):
 
 
 def _reset_runtime_singletons() -> None:
-    agent_runner._state.update(
-        {
-            "status": "idle",
-            "current_job": None,
-            "jobs_applied": 0,
-            "errors": [],
-            "started_at": None,
-            "stopped_at": None,
-            "profile": None,
-        }
-    )
-    agent_runner._plugin_registry.clear()
+    agent_runner.reset_runner_state()
     discovery_service.reset_source_health()
     llm_provider.reset_provider()
     app_main._ws_clients.clear()

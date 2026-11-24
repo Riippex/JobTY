@@ -28,6 +28,15 @@ SourceHealthStatus = Literal[
 ]
 
 EligibilityStatus = Literal["eligible", "ineligible", "unknown"]
+SubmissionOutcomeType = Literal["confirmed", "manual", "blocked", "failed", "unknown"]
+
+
+@dataclass
+class SubmissionResult:
+    outcome: SubmissionOutcomeType
+    message: str | None = None
+    evidence: dict = field(default_factory=dict)
+    dispatched: bool = False
 
 
 @dataclass(frozen=True)
@@ -136,6 +145,66 @@ class BaseJobBoard(ABC):
     @abstractmethod
     async def is_available(self) -> bool:
         """Return True when the board is reachable and credentials are valid."""
+
+    async def submit_application(
+        self,
+        job: JobListing,
+        cv_path: str,
+        profile_data: dict,
+        *,
+        answers: dict | None = None,
+    ) -> SubmissionResult:
+        """Execute an application and return a typed outcome instead of raw bool.
+
+        Plugins can override this directly to return confirmed/manual/blocked/
+        failed/unknown with confirmation evidence. Legacy ``apply()`` plugins
+        are adapted conservatively.
+        """
+        if not self.capabilities.can_apply:
+            return SubmissionResult(
+                outcome="manual",
+                dispatched=False,
+                message=f"Source '{self.source_id}' does not support automated application submission",
+            )
+
+        try:
+            raw = await self.apply(job, cv_path, profile_data)
+        except CaptchaDetectedError as exc:
+            return SubmissionResult(
+                outcome="blocked",
+                dispatched=False,
+                message=str(exc),
+                evidence={"board": self.source_id, "blocked_reason": "captcha"},
+            )
+        except TimeoutError as exc:
+            return SubmissionResult(
+                outcome="unknown",
+                dispatched=True,
+                message=f"Submission timed out after dispatch: {exc}",
+                evidence={"board": self.source_id, "uncertain_timeout": True},
+            )
+        except Exception as exc:
+            return SubmissionResult(
+                outcome="failed",
+                dispatched=False,
+                message=str(exc),
+                evidence={"board": self.source_id},
+            )
+
+        if isinstance(raw, SubmissionResult):
+            return raw
+        if raw is True:
+            return SubmissionResult(
+                outcome="confirmed",
+                dispatched=True,
+                evidence={"board": self.source_id, "url": job.url},
+            )
+        return SubmissionResult(
+            outcome="manual",
+            dispatched=False,
+            message="Application form is not supported for automated submission",
+            evidence={"board": self.source_id, "url": job.url},
+        )
 
     async def discover(
         self,

@@ -2,14 +2,14 @@
 
 import { useEffect, useRef, useState } from "react";
 import type { AgentEvent } from "@/hooks/useAgentFeed";
-import type { AgentStatusResponse } from "@/lib/api";
+import type { AgentStatusResponse, RunMode } from "@/lib/api";
 
 interface AgentStatusProps {
   events: AgentEvent[];
   status: AgentStatusResponse | null;
   isConnected: boolean;
   activeProfileName: string | null;
-  onStart: (profileName: string) => Promise<void>;
+  onStart: (profileName: string, mode: RunMode) => Promise<void>;
   onStop: () => Promise<void>;
   onClearEvents: () => void;
 }
@@ -97,6 +97,7 @@ export default function AgentStatus({
   onClearEvents,
 }: AgentStatusProps) {
   const feedRef = useRef<HTMLDivElement>(null);
+  const [selectedMode, setSelectedMode] = useState<RunMode>("assisted");
   const [actionLoading, setActionLoading] = useState(false);
   const [actionError, setActionError] = useState<string | null>(null);
 
@@ -110,6 +111,8 @@ export default function AgentStatus({
   const agentStatus = status?.status ?? "idle";
   const isRunning = agentStatus === "running";
   const isStopping = agentStatus === "stopping";
+  const effectiveMode: RunMode =
+    isRunning || isStopping ? (status?.mode ?? selectedMode) : selectedMode;
 
   const appliedCount =
     status?.jobs_applied ?? events.filter((e) => e.event === "applied").length;
@@ -125,7 +128,7 @@ export default function AgentStatus({
           setActionError("No active profile selected");
           return;
         }
-        await onStart(activeProfileName);
+        await onStart(activeProfileName, selectedMode);
       }
     } catch (err) {
       setActionError(err instanceof Error ? err.message : "Action failed");
@@ -139,6 +142,10 @@ export default function AgentStatus({
     running: "bg-green-500/20 text-green-400",
     stopping: "bg-yellow-500/20 text-yellow-400",
     stopped: "bg-neutral-800 text-neutral-300",
+    completed: "bg-green-500/15 text-green-300",
+    blocked: "bg-amber-500/20 text-amber-300",
+    failed: "bg-red-500/20 text-red-400",
+    interrupted: "bg-orange-500/20 text-orange-300",
     error: "bg-red-500/20 text-red-400",
   };
 
@@ -175,7 +182,34 @@ export default function AgentStatus({
           </span>
         </div>
 
-        <div className="flex items-center gap-2">
+        <div className="flex items-center gap-2 flex-wrap">
+          {/* Mode selector (defaults to Assisted; locked while active) */}
+          <div
+            className="flex items-center rounded-lg p-0.5 text-xs border"
+            style={{ background: "var(--bg-elevated)", borderColor: "var(--border)" }}
+            role="group"
+            aria-label="Run mode"
+          >
+            {(["assisted", "automatic"] as const).map((modeOption) => {
+              const active = effectiveMode === modeOption;
+              return (
+                <button
+                  key={modeOption}
+                  type="button"
+                  disabled={isRunning || isStopping}
+                  onClick={() => setSelectedMode(modeOption)}
+                  className="px-2 py-0.5 rounded-md capitalize transition-colors disabled:opacity-60"
+                  style={
+                    active
+                      ? { background: "var(--accent)", color: "white" }
+                      : { color: "var(--text-secondary)" }
+                  }
+                >
+                  {modeOption}
+                </button>
+              );
+            })}
+          </div>
           {appliedCount > 0 && (
             <span className="text-xs text-green-400 font-medium">
               {appliedCount} applied
@@ -212,6 +246,34 @@ export default function AgentStatus({
               : "Start"}
           </button>
         </div>
+      </div>
+
+      {/* Effective policy summary */}
+      <div
+        className="px-4 py-1.5 border-b text-xs flex flex-wrap items-center gap-3"
+        style={{
+          borderColor: "var(--border)",
+          background: "var(--bg-elevated)",
+          color: "var(--text-muted)",
+        }}
+      >
+        <span>
+          Mode:{" "}
+          <strong className="capitalize" style={{ color: "var(--text-primary)" }}>
+            {effectiveMode}
+          </strong>
+          {effectiveMode === "assisted"
+            ? " (requires approval before any send)"
+            : " (submits eligible jobs up to run policy cap)"}
+        </span>
+        {status?.policy && (
+          <>
+            <span>Run #{status.run_id}</span>
+            <span>Threshold ≥ {status.policy.score_threshold}</span>
+            <span>Cap: {status.policy.max_applications} apps / {status.policy.max_evaluations} evals</span>
+            <span>Max {status.policy.max_duration_seconds}s</span>
+          </>
+        )}
       </div>
 
       {/* Current job */}
@@ -331,7 +393,12 @@ export default function AgentStatus({
           className="flex items-center gap-4 px-4 py-2 border-t text-xs"
           style={{ borderColor: "var(--border)", color: "var(--text-muted)" }}
         >
+          <span>Discovered: <strong style={{ color: "var(--text-secondary)" }}>{status.jobs_discovered ?? 0}</strong></span>
+          <span>Evaluated: <strong style={{ color: "var(--text-secondary)" }}>{status.jobs_evaluated ?? 0}</strong></span>
           <span>Applied: <strong style={{ color: "var(--text-secondary)" }}>{status.jobs_applied}</strong></span>
+          {(status.jobs_manual_required ?? 0) > 0 && (
+            <span>Manual: <strong className="text-amber-300">{status.jobs_manual_required}</strong></span>
+          )}
           <span>
             Errors:{" "}
             <strong className={status.errors.length > 0 ? "text-red-400" : ""}>

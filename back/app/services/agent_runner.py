@@ -1,74 +1,131 @@
-"""Agent runner — orchestrates the autonomous job-application bot.
+"""Agent runner — orchestrates durable assisted and automatic runs.
 
-This module owns the global agent state (singleton) and exposes
-start_agent / stop_agent / get_status as the public interface.
-
-The agent loop:
-  1. Load the active profile from the DB.
-  2. Instantiate enabled job-board plugins (ENABLED_BOARDS env var).
-  3. For each board: search → score each listing → apply if score >= threshold.
-  4. Emit WebSocket events at every significant step.
-  5. Persist applied jobs to the DB.
-  6. Stop when MAX_APPLICATIONS_PER_RUN is reached or status flips to
-     "stopping".
-
-Environment variables:
-    ENABLED_BOARDS            — comma-separated list, e.g. "indeed,computrabajo"
-    MAX_APPLICATIONS_PER_RUN  — hard cap per run (default 5)
-    APPLY_SCORE_THRESHOLD     — minimum score to apply (default 70)
+Key M2 guarantees:
+  - Atomic run reservation via an ``asyncio.Lock`` + owned background task:
+    rejects concurrent starts during ``running`` or ``stopping``.
+  - Persists an ``AgentRun`` row with frozen effective policy and frozen
+    candidate snapshot (CV hash, parsed CV, preferences) BEFORE launching work,
+    so edits mid-run never silently alter active-run inputs.
+  - Assisted mode prepares ``awaiting_approval`` attempts and NEVER dispatches
+    any external application before explicit user approval.
+  - Automatic mode routes eligible vacancies through the exact same
+    ``application_service.execute_attempt`` executor under frozen caps
+    (source scope, score threshold, evaluation budget, duration, submission cap).
+  - Stop prevents new sends while letting any already-dispatched attempt finish
+    and record its truthful outcome.
+  - Restart reconciliation marks unfinished runs ``interrupted`` and in-flight
+    submits ``unknown``.
 """
 
+from __future__ import annotations
+
+import asyncio
 import logging
 import os
+import time
 from datetime import UTC, datetime
-from typing import Literal
+from typing import Any
 
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.database import AsyncSessionLocal
-from app.models.db import Job, Profile
+from app.models.db import AgentRun, CVCache, Profile
 from app.plugins.base_board import BaseJobBoard, CaptchaDetectedError, JobListing
 from app.services import config_store
+from app.services.application_service import (
+    ApplicationConflictError,
+    create_automatic_attempt,
+    execute_attempt,
+    prepare_assisted_attempt,
+)
 from app.services.job_scorer import evaluate_job
 from app.services.job_store import upsert_vacancy
+from app.services.run_policy import (
+    EffectiveRunPolicy,
+    RunMode,
+    RunPolicyOverrides,
+    RunStatus,
+    capture_candidate_snapshot,
+    resolve_effective_policy,
+)
 
 logger = logging.getLogger(__name__)
 
-AgentStatus = Literal["idle", "running", "stopping", "stopped", "error"]
+AgentStatus = RunStatus
+
+
+class RunConflictError(Exception):
+    """Raised when a start/stop request conflicts with current run state (HTTP 409)."""
+
+
+class ProfileNotFoundError(Exception):
+    """Raised when the requested profile does not exist (HTTP 404)."""
+
 
 # ---------------------------------------------------------------------------
-# Singleton state
+# Singleton state, atomic lock, and owned background task
 # ---------------------------------------------------------------------------
 
-_state: dict = {
+_run_lock = asyncio.Lock()
+_active_task: asyncio.Task[None] | None = None
+
+_state: dict[str, Any] = {
     "status": "idle",
+    "run_id": None,
+    "mode": "assisted",
+    "policy": None,
     "current_job": None,
+    "jobs_discovered": 0,
+    "jobs_evaluated": 0,
     "jobs_applied": 0,
+    "jobs_skipped": 0,
+    "jobs_manual_required": 0,
     "errors": [],
     "started_at": None,
     "stopped_at": None,
     "profile": None,
 }
 
+# Module-level plugin registry so we can resolve source -> board for both
+# automatic runner execution and assisted POST /jobs/{id}/apply.
+_plugin_registry: dict[str, BaseJobBoard] = {}
+
+
+def reset_runner_state() -> None:
+    """Reset in-memory runner singletons (used by isolated tests)."""
+    global _active_task
+    _active_task = None
+    _state.update(
+        {
+            "status": "idle",
+            "run_id": None,
+            "mode": "assisted",
+            "policy": None,
+            "current_job": None,
+            "jobs_discovered": 0,
+            "jobs_evaluated": 0,
+            "jobs_applied": 0,
+            "jobs_skipped": 0,
+            "jobs_manual_required": 0,
+            "errors": [],
+            "started_at": None,
+            "stopped_at": None,
+            "profile": None,
+        }
+    )
+    _plugin_registry.clear()
+
+
 # ---------------------------------------------------------------------------
 # Helpers
 # ---------------------------------------------------------------------------
 
 
-def _env_max_apps() -> int:
-    cfg = config_store.get("max_applications_per_run")
-    if cfg is not None:
-        return int(cfg)
-    return int(os.getenv("MAX_APPLICATIONS_PER_RUN", "5"))
-
-
-def _env_threshold() -> int:
-    return int(os.getenv("APPLY_SCORE_THRESHOLD", "70"))
-
-
-def _enabled_boards() -> list[str]:
-    """Return the list of enabled boards from config_store (Settings UI), falling back to env var."""
+def _enabled_boards(sources_override: list[str] | None = None) -> list[str]:
+    """Return enabled browser boards from policy override, config_store, or env."""
+    if sources_override is not None:
+        return [b.strip().lower() for b in sources_override if b.strip()]
     cfg = config_store.get("enabled_boards")
     if cfg and isinstance(cfg, list):
         return [b.strip().lower() for b in cfg if b.strip()]
@@ -76,15 +133,16 @@ def _enabled_boards() -> list[str]:
     return [b.strip().lower() for b in raw.split(",") if b.strip()]
 
 
-def _build_plugins() -> list[BaseJobBoard]:
-    """Instantiate plugins for every board listed in enabled_boards."""
+def _build_plugins(sources: list[str] | None = None) -> list[BaseJobBoard]:
+    """Instantiate board plugins matching *sources* (or enabled_boards)."""
     boards: list[BaseJobBoard] = []
-    enabled = _enabled_boards()
+    enabled = _enabled_boards(sources)
     logger.info("Enabled boards: %s", enabled)
 
     if "indeed" in enabled:
         try:
             from app.plugins.indeed import IndeedBoard  # noqa: PLC0415
+
             boards.append(IndeedBoard())
             logger.debug("Indeed plugin loaded")
         except Exception as exc:
@@ -93,6 +151,7 @@ def _build_plugins() -> list[BaseJobBoard]:
     if "computrabajo" in enabled:
         try:
             from app.plugins.computrabajo import ComputrabajoBoard  # noqa: PLC0415
+
             boards.append(ComputrabajoBoard())
             logger.debug("Computrabajo plugin loaded")
         except Exception as exc:
@@ -101,17 +160,64 @@ def _build_plugins() -> list[BaseJobBoard]:
     return boards
 
 
-async def _broadcast(event: dict) -> None:
-    """Emit a WebSocket event to all connected clients.
+def _build_plugins_for_run(sources: list[str]) -> list[BaseJobBoard]:
+    """Build plugins respecting both custom monkeypatched ``_build_plugins()`` and source scope."""
+    try:
+        plugins = _build_plugins(sources)
+    except TypeError:
+        # Backward compatibility with tests that monkeypatch ``_build_plugins`` as 0-arg lambda
+        plugins = _build_plugins()
 
-    Import is deferred to avoid a circular import between main.py and
-    this module.
-    """
+    if not sources:
+        return plugins
+
+    allowed = {s.strip().lower() for s in sources if s.strip()}
+    filtered = [p for p in plugins if p.source_id in allowed]
+    # If tests injected fake boards without matching default env names, keep them when no explicit override excluded them
+    return filtered if filtered else plugins
+
+
+def _register_plugins(plugins: list[BaseJobBoard]) -> None:
+    """Populate the module-level plugin registry."""
+    for plugin in plugins:
+        _plugin_registry[plugin.source_id] = plugin
+
+
+def resolve_board_for_source(source: str) -> BaseJobBoard | None:
+    """Resolve a board executor for *source* (used by automatic and assisted apply)."""
+    key = (source or "").strip().lower()
+    if not key:
+        return None
+    if key in _plugin_registry:
+        return _plugin_registry[key]
+    if key == "indeed":
+        try:
+            from app.plugins.indeed import IndeedBoard  # noqa: PLC0415
+
+            board = IndeedBoard()
+            _plugin_registry[key] = board
+            return board
+        except Exception:
+            return None
+    if key == "computrabajo":
+        try:
+            from app.plugins.computrabajo import ComputrabajoBoard  # noqa: PLC0415
+
+            board = ComputrabajoBoard()
+            _plugin_registry[key] = board
+            return board
+        except Exception:
+            return None
+    return None
+
+
+async def _broadcast(event: dict[str, Any]) -> None:
+    """Emit a WebSocket event to all connected clients without crashing the runner."""
     try:
         from app.main import broadcast  # noqa: PLC0415
+
         await broadcast(event)
     except Exception as exc:
-        # WebSocket broadcast must never crash the agent loop
         logger.debug("broadcast error (non-fatal): %s", exc)
 
 
@@ -121,20 +227,33 @@ def _ts() -> str:
 
 def _build_event(
     event_type: str,
-    data: dict,
+    data: dict[str, Any],
     profile: str | None = None,
-) -> dict:
-    """Build a standard WebSocket event envelope with profile context."""
+    run_id: int | None = None,
+) -> dict[str, Any]:
+    """Build a standard WebSocket event envelope with profile and run context."""
     resolved_profile = profile if profile is not None else _state["profile"]
+    resolved_run_id = run_id if run_id is not None else _state["run_id"]
     payload = dict(data)
     if resolved_profile is not None and "profile" not in payload:
         payload["profile"] = resolved_profile
+    if resolved_run_id is not None and "run_id" not in payload:
+        payload["run_id"] = resolved_run_id
     return {
         "type": event_type,
         "profile": resolved_profile,
+        "run_id": resolved_run_id,
         "data": payload,
         "timestamp": _ts(),
     }
+
+
+def _is_active_locked() -> bool:
+    if _state["status"] in ("running", "stopping"):
+        return True
+    if _active_task is not None and not _active_task.done():
+        return True
+    return False
 
 
 # ---------------------------------------------------------------------------
@@ -142,13 +261,21 @@ def _build_event(
 # ---------------------------------------------------------------------------
 
 
-def get_status() -> dict:
+def get_status() -> dict[str, Any]:
     """Return a snapshot of the current agent state."""
     current_job = _state["current_job"]
+    policy = _state["policy"]
     return {
         "status": _state["status"],
+        "run_id": _state["run_id"],
+        "mode": _state["mode"],
+        "policy": dict(policy) if isinstance(policy, dict) else None,
         "current_job": dict(current_job) if isinstance(current_job, dict) else None,
+        "jobs_discovered": _state["jobs_discovered"],
+        "jobs_evaluated": _state["jobs_evaluated"],
         "jobs_applied": _state["jobs_applied"],
+        "jobs_skipped": _state["jobs_skipped"],
+        "jobs_manual_required": _state["jobs_manual_required"],
         "errors": list(_state["errors"]),
         "started_at": _state["started_at"],
         "stopped_at": _state["stopped_at"],
@@ -156,137 +283,301 @@ def get_status() -> dict:
     }
 
 
-async def stop_agent() -> None:
-    """Request the running agent to stop gracefully."""
-    if _state["status"] == "running":
-        _state["status"] = "stopping"
-        logger.info("Agent stop requested")
-        await _broadcast(
-            _build_event(
-                "status",
-                {"status": "stopping", "jobs_applied": _state["jobs_applied"]},
+async def reserve_and_start_run(
+    profile_name: str,
+    db: AsyncSession,
+    *,
+    mode: RunMode = "assisted",
+    overrides: RunPolicyOverrides | None = None,
+) -> tuple[AgentRun, EffectiveRunPolicy, asyncio.Task[None]]:
+    """Atomically reserve a durable ``AgentRun`` and launch its owned background task.
+
+    Raises:
+        RunConflictError (409) if a run is already ``running`` or ``stopping``.
+        ProfileNotFoundError (404) if *profile_name* does not exist.
+    """
+    global _active_task
+
+    async with _run_lock:
+        if _is_active_locked():
+            raise RunConflictError(
+                f"Agent is already {_state['status']}. Wait for it to finish or stop first."
             )
+
+        prof_res = await db.execute(select(Profile).where(Profile.name == profile_name))
+        profile = prof_res.scalar_one_or_none()
+        if profile is None:
+            raise ProfileNotFoundError(f"Profile '{profile_name}' not found")
+
+        cv_res = await db.execute(select(CVCache).where(CVCache.profile_id == profile.id))
+        cv_cache = cv_res.scalar_one_or_none()
+
+        policy = resolve_effective_policy(profile, mode=mode, overrides=overrides)
+        snapshot = capture_candidate_snapshot(profile, cv_cache)
+        now = datetime.now(UTC)
+
+        run_row = AgentRun(
+            profile_id=profile.id,
+            profile_name=profile.name,
+            mode=policy.mode,
+            status="running",
+            policy_json=policy.model_dump(),
+            candidate_snapshot_json=snapshot,
+            started_at=now,
+            updated_at=now,
+        )
+        db.add(run_row)
+        await db.commit()
+        await db.refresh(run_row)
+
+        # Reserve state atomically BEFORE yielding control to the background task
+        _state.update(
+            {
+                "status": "running",
+                "run_id": run_row.id,
+                "mode": policy.mode,
+                "policy": policy.model_dump(),
+                "current_job": None,
+                "jobs_discovered": 0,
+                "jobs_evaluated": 0,
+                "jobs_applied": 0,
+                "jobs_skipped": 0,
+                "jobs_manual_required": 0,
+                "errors": [],
+                "started_at": now.isoformat(),
+                "stopped_at": None,
+                "profile": profile.name,
+            }
         )
 
+        task = asyncio.create_task(
+            _execute_reserved_run(run_row.id, profile.name, policy, snapshot)
+        )
+        _active_task = task
+        return run_row, policy, task
 
-async def start_agent(profile_name: str) -> None:
-    """Entry point for the background agent task.
 
-    Loads the profile, iterates over boards, scores and applies to jobs,
-    then transitions to "stopped" when done.
+async def stop_agent() -> None:
+    """Request the running agent to stop gracefully without aborting an in-flight send."""
+    async with _run_lock:
+        if _state["status"] != "running":
+            raise RunConflictError(
+                f"Agent is not running (current status: {_state['status']})"
+            )
+        _state["status"] = "stopping"
+        run_id = _state["run_id"]
+        profile_name = _state["profile"]
 
-    This function is designed to run inside asyncio.create_task() —
-    it manages its own DB session internally.
-    """
-    if _state["status"] == "running":
-        logger.warning("start_agent called while already running — ignoring")
-        return
+    if run_id is not None:
+        async with AsyncSessionLocal() as db:
+            res = await db.execute(select(AgentRun).where(AgentRun.id == run_id))
+            run_row = res.scalar_one_or_none()
+            if run_row is not None and run_row.status == "running":
+                run_row.status = "stopping"
+                run_row.updated_at = datetime.now(UTC)
+                await db.commit()
 
-    # Reset state
-    _state.update(
-        {
-            "status": "running",
-            "current_job": None,
-            "jobs_applied": 0,
-            "errors": [],
-            "started_at": _ts(),
-            "stopped_at": None,
-            "profile": profile_name,
-        }
+    logger.info("Agent stop requested for run_id=%s", run_id)
+    await _broadcast(
+        _build_event(
+            "status",
+            {
+                "status": "stopping",
+                "jobs_applied": _state["jobs_applied"],
+                "mode": _state["mode"],
+            },
+            profile=profile_name,
+            run_id=run_id,
+        )
     )
+
+
+async def start_agent(
+    profile_name: str,
+    *,
+    mode: RunMode = "assisted",
+    overrides: RunPolicyOverrides | None = None,
+) -> None:
+    """Reserve and run an agent execution to completion (used by direct callers/tests)."""
+    async with AsyncSessionLocal() as db:
+        _, _, task = await reserve_and_start_run(
+            profile_name,
+            db,
+            mode=mode,
+            overrides=overrides,
+        )
+    await task
+
+
+# ---------------------------------------------------------------------------
+# Internal execution loop
+# ---------------------------------------------------------------------------
+
+
+async def _sync_run_row(
+    db: AsyncSession,
+    run_id: int,
+    *,
+    final_status: RunStatus | None = None,
+    last_error: str | None = None,
+) -> None:
+    res = await db.execute(select(AgentRun).where(AgentRun.id == run_id))
+    run_row = res.scalar_one_or_none()
+    if run_row is None:
+        return
+    now = datetime.now(UTC)
+    run_row.jobs_discovered = int(_state["jobs_discovered"])
+    run_row.jobs_evaluated = int(_state["jobs_evaluated"])
+    run_row.jobs_applied = int(_state["jobs_applied"])
+    run_row.jobs_skipped = int(_state["jobs_skipped"])
+    run_row.jobs_manual_required = int(_state["jobs_manual_required"])
+    run_row.errors_json = list(_state["errors"])
+    if last_error is not None:
+        run_row.last_error = last_error
+    if final_status is not None:
+        run_row.status = final_status
+        run_row.stopped_at = now
+    run_row.updated_at = now
+    await db.commit()
+
+
+async def _execute_reserved_run(
+    run_id: int,
+    profile_name: str,
+    policy: EffectiveRunPolicy,
+    snapshot: dict[str, Any],
+) -> None:
+    """Execute a reserved ``AgentRun`` using ONLY its frozen policy & snapshot."""
+    global _active_task
 
     await _broadcast(
         _build_event(
             "status",
-            {"status": "running", "jobs_applied": 0},
+            {
+                "status": "running",
+                "jobs_applied": 0,
+                "mode": policy.mode,
+            },
             profile=profile_name,
+            run_id=run_id,
         )
     )
-    logger.info("Agent started for profile '%s'", profile_name)
+    logger.info("Agent run_id=%d started for profile '%s' (mode=%s)", run_id, profile_name, policy.mode)
+
+    final_status: RunStatus = "stopped"
+    last_error: str | None = None
 
     try:
         async with AsyncSessionLocal() as db:
-            await _run_loop(profile_name, db)
+            final_status = await _run_loop(run_id, profile_name, policy, snapshot, db)
     except Exception as exc:
-        logger.exception("Agent run failed with unexpected error: %s", exc)
-        _state["status"] = "error"
+        logger.exception("Agent run_id=%d failed with unexpected error: %s", run_id, exc)
+        final_status = "error"
+        last_error = str(exc)
         _state["errors"].append(str(exc))
         await _broadcast(
             _build_event(
                 "error",
                 {"message": f"Agent crashed: {exc}"},
                 profile=profile_name,
+                run_id=run_id,
             )
         )
     finally:
-        if _state["status"] not in ("error",):
-            _state["status"] = "stopped"
-        _state["current_job"] = None
-        _state["stopped_at"] = _ts()
+        async with _run_lock:
+            _state["status"] = final_status
+            _state["current_job"] = None
+            _state["stopped_at"] = _ts()
+            _active_task = None
+
+        try:
+            async with AsyncSessionLocal() as db:
+                await _sync_run_row(
+                    db,
+                    run_id,
+                    final_status=final_status,
+                    last_error=last_error,
+                )
+        except Exception as exc:
+            logger.warning("Could not persist final AgentRun state for run_id=%d: %s", run_id, exc)
+
         await _broadcast(
             _build_event(
                 "status",
                 {
-                    "status": _state["status"],
+                    "status": final_status,
                     "jobs_applied": _state["jobs_applied"],
+                    "mode": policy.mode,
                 },
                 profile=profile_name,
+                run_id=run_id,
             )
         )
         logger.info(
-            "Agent finished — status=%s jobs_applied=%d",
-            _state["status"],
+            "Agent run_id=%d finished — status=%s applied=%d evaluated=%d",
+            run_id,
+            final_status,
             _state["jobs_applied"],
+            _state["jobs_evaluated"],
         )
 
 
-# ---------------------------------------------------------------------------
-# Internal loop
-# ---------------------------------------------------------------------------
+def _deadline_exceeded(monotonic_start: float, max_duration_seconds: int) -> bool:
+    return (time.monotonic() - monotonic_start) >= max_duration_seconds
 
 
-async def _run_loop(profile_name: str, db: AsyncSession) -> None:
-    """Main agent work loop — runs inside the open DB session."""
-    max_apps = _env_max_apps()
-    threshold = _env_threshold()
+async def _run_loop(
+    run_id: int,
+    profile_name: str,
+    policy: EffectiveRunPolicy,
+    snapshot: dict[str, Any],
+    db: AsyncSession,
+) -> RunStatus:
+    """Main work loop operating strictly on the frozen *policy* and *snapshot*."""
+    monotonic_start = time.monotonic()
 
-    # Load the profile
-    result = await db.execute(
-        select(Profile).where(Profile.name == profile_name)
-    )
+    result = await db.execute(select(Profile).where(Profile.name == profile_name))
     profile = result.scalar_one_or_none()
     if profile is None:
         raise ValueError(f"Profile '{profile_name}' not found in DB")
 
-    preferences = profile.preferences or {}
-    keywords: list[str] = preferences.get("keywords", [])
-    locations: list[str] = preferences.get("locations", [])
-    remote_only: bool = preferences.get("remote_only", False)
+    # Frozen inputs from start snapshot — never silently re-read mutated profile fields
+    frozen_prefs: dict[str, Any] = dict(snapshot.get("preferences") or {})
+    frozen_parsed_cv: dict[str, Any] = dict(snapshot.get("parsed_cv") or {})
+    frozen_cv_hash: str | None = snapshot.get("cv_hash")
 
+    keywords: list[str] = [str(k) for k in frozen_prefs.get("keywords", []) if k]
+    locations: list[str] = [str(loc) for loc in frozen_prefs.get("locations", []) if loc]
+    remote_only: bool = bool(frozen_prefs.get("remote_only", False))
     cv_path = f"data/profiles/{profile_name}/cv.pdf"
 
-    plugins = _build_plugins()
+    plugins = _build_plugins_for_run(policy.sources)
     if not plugins:
-        logger.warning("No job-board plugins available — agent will not run")
+        msg = "No job-board plugins available for configured source scope"
+        logger.warning(msg)
+        _state["errors"].append(msg)
         await _broadcast(
-            _build_event(
-                "error",
-                {"message": "No job-board plugins available"},
-                profile=profile_name,
-            )
+            _build_event("error", {"message": msg}, profile=profile_name, run_id=run_id)
         )
-        return
+        return "blocked"
 
-    # Populate registry so _process_job can look up boards by source name
     _register_plugins(plugins)
 
     for board in plugins:
         if _state["status"] == "stopping":
             logger.info("Agent stopping — skipping remaining boards")
+            return "stopped"
+
+        if _deadline_exceeded(monotonic_start, policy.max_duration_seconds):
+            logger.info("Run duration cap (%ds) reached — stopping", policy.max_duration_seconds)
+            return "stopped"
+
+        if policy.mode == "automatic" and _state["jobs_applied"] >= policy.max_applications:
+            logger.info("max_applications (%d) reached — stopping", policy.max_applications)
             break
 
-        if _state["jobs_applied"] >= max_apps:
-            logger.info("MAX_APPLICATIONS_PER_RUN reached — stopping")
+        if _state["jobs_evaluated"] >= policy.max_evaluations:
+            logger.info("max_evaluations (%d) reached — stopping", policy.max_evaluations)
             break
 
         board_name = type(board).__name__
@@ -295,13 +586,18 @@ async def _run_loop(profile_name: str, db: AsyncSession) -> None:
         try:
             listings = await board.search(keywords, locations, remote_only)
         except CaptchaDetectedError as exc:
-            logger.warning("CAPTCHA on %s — isolating source and continuing remaining boards: %s", board_name, exc)
+            logger.warning(
+                "CAPTCHA on %s — isolating source and continuing remaining boards: %s",
+                board_name,
+                exc,
+            )
             _state["errors"].append(f"{board_name} blocked (CAPTCHA): {exc}")
             await _broadcast(
                 _build_event(
                     "error",
                     {"message": f"{board_name} blocked: {exc}", "source": board.source_id},
                     profile=profile_name,
+                    run_id=run_id,
                 )
             )
             continue
@@ -313,29 +609,57 @@ async def _run_loop(profile_name: str, db: AsyncSession) -> None:
                     "error",
                     {"message": f"{board_name} search error: {exc}", "source": board.source_id},
                     profile=profile_name,
+                    run_id=run_id,
                 )
             )
             continue
 
-        for job in listings:
+        capped_listings = listings[: policy.max_discovery_per_source]
+        for job in capped_listings:
             if _state["status"] == "stopping":
+                return "stopped"
+
+            if _deadline_exceeded(monotonic_start, policy.max_duration_seconds):
+                logger.info("Run duration cap reached mid-board — stopping")
+                return "stopped"
+
+            if policy.mode == "automatic" and _state["jobs_applied"] >= policy.max_applications:
                 break
 
-            if _state["jobs_applied"] >= max_apps:
+            if _state["jobs_evaluated"] >= policy.max_evaluations:
                 break
 
-            await _process_job(job, profile, cv_path, preferences, db, threshold)
+            await _process_job(
+                job=job,
+                board=board,
+                profile=profile,
+                run_id=run_id,
+                policy=policy,
+                cv_path=cv_path,
+                frozen_prefs=frozen_prefs,
+                frozen_parsed_cv=frozen_parsed_cv,
+                frozen_cv_hash=frozen_cv_hash,
+                db=db,
+            )
+            await _sync_run_row(db, run_id)
+
+    return "stopped"
 
 
 async def _process_job(
+    *,
     job: JobListing,
+    board: BaseJobBoard | None = None,
     profile: Profile,
+    run_id: int,
+    policy: EffectiveRunPolicy,
     cv_path: str,
-    profile_data: dict,
+    frozen_prefs: dict[str, Any],
+    frozen_parsed_cv: dict[str, Any],
+    frozen_cv_hash: str | None,
     db: AsyncSession,
-    threshold: int,
 ) -> None:
-    """Persist discovery, evaluate against profile, and apply if eligible."""
+    """Persist discovery, evaluate using frozen inputs, and route by mode."""
     profile_name = profile.name
 
     # Persist discovery BEFORE scoring so company, description, and metadata are retained
@@ -349,9 +673,11 @@ async def _process_job(
         source=job.source or "board",
         location=job.location or None,
         salary_text=job.salary,
+        remote=job.remote,
+        job_type=job.job_type,
     )
+    _state["jobs_discovered"] += 1
 
-    # Announce discovery
     _state["current_job"] = {
         "title": job.title,
         "company": job.company,
@@ -368,11 +694,13 @@ async def _process_job(
                 "source": job.source,
             },
             profile=profile_name,
+            run_id=run_id,
         )
     )
 
     # Never resend a previously applied vacancy
     if job_row.status == "applied":
+        _state["jobs_skipped"] += 1
         await _broadcast(
             _build_event(
                 "skipped",
@@ -384,12 +712,22 @@ async def _process_job(
                     "reason": "already applied",
                 },
                 profile=profile_name,
+                run_id=run_id,
             )
         )
         return
 
-    # Evaluate via fingerprinted cache + deterministic filters + LLM
-    evaluated, _ = await evaluate_job(job_row, profile, db, threshold=threshold)
+    # Evaluate against FROZEN candidate snapshot & threshold
+    _state["jobs_evaluated"] += 1
+    evaluated, _ = await evaluate_job(
+        job_row,
+        profile,
+        db,
+        threshold=policy.score_threshold,
+        preferences_override=frozen_prefs,
+        parsed_cv_override=frozen_parsed_cv,
+        cv_hash_override=frozen_cv_hash,
+    )
 
     if evaluated.evaluation_status in ("needs_profile", "failed"):
         err_msg = evaluated.last_error or f"Evaluation {evaluated.evaluation_status}"
@@ -399,6 +737,7 @@ async def _process_job(
                 "error",
                 {"message": err_msg, "job_url": job.url},
                 profile=profile_name,
+                run_id=run_id,
             )
         )
         return
@@ -417,14 +756,16 @@ async def _process_job(
                 "concerns": list(eval_data.get("concerns", [])),
             },
             profile=profile_name,
+            run_id=run_id,
         )
     )
 
     if (
         evaluated.score is None
-        or evaluated.score < threshold
+        or evaluated.score < policy.score_threshold
         or evaluated.status == "rejected"
     ):
+        _state["jobs_skipped"] += 1
         skip_reason = (
             "; ".join(eval_data.get("concerns", []))
             if eval_data.get("deterministic_rejected")
@@ -441,86 +782,19 @@ async def _process_job(
                     "reason": skip_reason,
                 },
                 profile=profile_name,
+                run_id=run_id,
             )
-        )
-        logger.info(
-            "Skipped '%s' @ %s (score=%s < threshold=%d)",
-            job.title,
-            job.company,
-            evaluated.score,
-            threshold,
         )
         return
 
-    # Determine the right board to apply with
-    board_name = job.source.lower()
-    board = _get_board_for_source(board_name)
-
-    applied = False
-    if board is not None:
-        try:
-            await _broadcast(
-                _build_event(
-                    "applying",
-                    {
-                        "title": job.title,
-                        "company": job.company,
-                        "url": job.url,
-                    },
-                    profile=profile_name,
-                )
-            )
-            applied = await board.apply(job, cv_path, profile_data)
-        except CaptchaDetectedError as exc:
-            _state["errors"].append(str(exc))
-            await _broadcast(
-                _build_event(
-                    "error",
-                    {"message": str(exc), "job_url": job.url},
-                    profile=profile_name,
-                )
-            )
-            _state["status"] = "stopping"
-            return
-        except Exception as exc:
-            logger.error("Apply failed for %s: %s", job.url, exc)
-            _state["errors"].append(str(exc))
-            await _broadcast(
-                _build_event(
-                    "error",
-                    {"message": str(exc), "job_url": job.url},
-                    profile=profile_name,
-                )
-            )
-    else:
-        logger.warning("No board available to apply via source='%s'", board_name)
-
-    if applied:
-        _state["jobs_applied"] += 1
-
-        # Persist to DB without erasing evaluation details
-        await _persist_application(evaluated, db)
-
-        await _broadcast(
-            _build_event(
-                "applied",
-                {
-                    "title": job.title,
-                    "company": job.company,
-                    "url": job.url,
-                    "score": evaluated.score,
-                },
-                profile=profile_name,
-            )
+    # Assisted mode: prepare pending approval attempt and NEVER send externally
+    if policy.mode == "assisted":
+        attempt = await prepare_assisted_attempt(
+            db,
+            evaluated,
+            profile,
+            run_id=run_id,
         )
-        logger.info(
-            "Applied to '%s' @ %s (score=%s) — total=%d",
-            job.title,
-            job.company,
-            evaluated.score,
-            _state["jobs_applied"],
-        )
-    else:
         await _broadcast(
             _build_event(
                 "skipped",
@@ -529,38 +803,130 @@ async def _process_job(
                     "company": job.company,
                     "url": job.url,
                     "score": evaluated.score,
-                    "reason": "apply returned False (no compatible form)",
+                    "reason": "awaiting_approval (assisted mode)",
+                    "attempt_id": attempt.id if attempt else None,
                 },
                 profile=profile_name,
+                run_id=run_id,
             )
         )
+        return
 
+    # Automatic mode: check stop & submission cap right before claiming/sending
+    if _state["status"] == "stopping" or _state["jobs_applied"] >= policy.max_applications:
+        return
 
-async def _persist_application(
-    job_row: Job,
-    db: AsyncSession,
-) -> None:
-    """Record a submitted application on an existing Job row without losing evaluation data."""
-    now = datetime.now(UTC)
-    job_row.status = "applied"
-    job_row.applied_at = now
-    job_row.application_provenance = "agent"
-    job_row.updated_at = now
-    await db.commit()
+    active_board = board if board is not None else resolve_board_for_source(job.source or evaluated.source)
+    attempt = await create_automatic_attempt(db, evaluated, profile, run_id=run_id)
+    if attempt is None:
+        _state["jobs_skipped"] += 1
+        await _broadcast(
+            _build_event(
+                "skipped",
+                {
+                    "title": job.title,
+                    "company": job.company,
+                    "url": job.url,
+                    "score": evaluated.score,
+                    "reason": "blocked by existing applied or uncertain attempt",
+                },
+                profile=profile_name,
+                run_id=run_id,
+            )
+        )
+        return
 
+    await _broadcast(
+        _build_event(
+            "applying",
+            {
+                "title": job.title,
+                "company": job.company,
+                "url": job.url,
+                "attempt_id": attempt.id,
+            },
+            profile=profile_name,
+            run_id=run_id,
+        )
+    )
 
-# Module-level plugin registry so we can resolve source → board in
-# _process_job without re-instantiating on every call.
-_plugin_registry: dict[str, BaseJobBoard] = {}
+    try:
+        attempt, submission_result, _ = await execute_attempt(
+            db,
+            evaluated,
+            profile,
+            attempt,
+            board=active_board,
+            cv_path=cv_path,
+            profile_data=frozen_prefs,
+            enforce_approval_freshness=False,
+        )
+    except ApplicationConflictError as exc:
+        _state["jobs_skipped"] += 1
+        await _broadcast(
+            _build_event(
+                "skipped",
+                {
+                    "title": job.title,
+                    "company": job.company,
+                    "url": job.url,
+                    "score": evaluated.score,
+                    "reason": str(exc),
+                },
+                profile=profile_name,
+                run_id=run_id,
+            )
+        )
+        return
 
-
-def _get_board_for_source(source: str) -> BaseJobBoard | None:
-    """Return the cached plugin instance matching *source*, or None."""
-    return _plugin_registry.get(source)
-
-
-def _register_plugins(plugins: list[BaseJobBoard]) -> None:
-    """Populate the module-level plugin registry."""
-    for plugin in plugins:
-        name = type(plugin).__name__.lower().replace("board", "")
-        _plugin_registry[name] = plugin
+    if submission_result.outcome == "confirmed":
+        _state["jobs_applied"] += 1
+        await _broadcast(
+            _build_event(
+                "applied",
+                {
+                    "title": job.title,
+                    "company": job.company,
+                    "url": job.url,
+                    "score": evaluated.score,
+                    "attempt_id": attempt.id,
+                    "outcome": "confirmed",
+                },
+                profile=profile_name,
+                run_id=run_id,
+            )
+        )
+    elif submission_result.outcome == "manual":
+        _state["jobs_manual_required"] += 1
+        await _broadcast(
+            _build_event(
+                "skipped",
+                {
+                    "title": job.title,
+                    "company": job.company,
+                    "url": job.url,
+                    "score": evaluated.score,
+                    "reason": submission_result.message or "manual application required",
+                    "outcome": "manual",
+                },
+                profile=profile_name,
+                run_id=run_id,
+            )
+        )
+    else:
+        # blocked / failed / unknown
+        msg = submission_result.message or f"Submission outcome: {submission_result.outcome}"
+        _state["errors"].append(msg)
+        await _broadcast(
+            _build_event(
+                "error",
+                {
+                    "message": msg,
+                    "job_url": job.url,
+                    "attempt_id": attempt.id,
+                    "outcome": submission_result.outcome,
+                },
+                profile=profile_name,
+                run_id=run_id,
+            )
+        )

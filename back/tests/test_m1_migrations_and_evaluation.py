@@ -13,7 +13,7 @@ from sqlalchemy import select, text
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession, create_async_engine
 
-from app.migrations import run_migrations
+from app.migrations import MIGRATIONS, run_migrations
 from app.models.db import CVCache, Job
 from app.plugins.base_board import JobListing
 from app.services import agent_runner, job_scorer
@@ -40,6 +40,11 @@ def test_normalize_job_url_strips_tracking_params_but_preserves_job_ids_and_frag
     assert normalize_job_url("https://example.com/jobs#job-1") != normalize_job_url(
         "https://example.com/jobs#job-2"
     )
+    for query in ("?ref=101", "?id=", "?id=101&id=202"):
+        listing = f"https://example.com/jobs{query}"
+        assert normalize_job_url(f"{listing}&utm_source=feed") == listing
+    assert normalize_job_url("https://[::1]:8443/jobs") == "https://[::1]:8443/jobs"
+    assert normalize_job_url("https://[broken/Job/A") == "https://[broken/Job/A"
 
 
 async def test_versioned_migration_preserves_legacy_data_merges_duplicates_and_is_idempotent(
@@ -119,7 +124,7 @@ async def test_versioned_migration_preserves_legacy_data_merges_duplicates_and_i
     engine = create_async_engine(f"sqlite+aiosqlite:///{legacy_db.as_posix()}")
     try:
         applied_first = await run_migrations(engine)
-        assert applied_first == [1]
+        assert applied_first == [version for version, _, _ in MIGRATIONS]
 
         # Pre-migration backup file was created alongside the DB
         backups = list(tmp_path.glob("legacy_jobty.db.pre_001_m1_jobs_evaluation_and_identity_*.bak"))
@@ -714,13 +719,11 @@ async def test_migration_preserves_distinct_fragment_id_vacancies_and_wal_backup
     wal_file = tmp_path / "wal_legacy.db-wal"
     assert wal_file.exists() and wal_file.stat().st_size > 0
 
-    reader.rollback()
-    reader.close()
-
     engine = create_async_engine(f"sqlite+aiosqlite:///{legacy_db.as_posix()}")
     try:
         applied = await run_migrations(engine)
-        assert applied == [1]
+        assert applied == [version for version, _, _ in MIGRATIONS]
+        assert reader.execute("SELECT COUNT(*) FROM jobs").fetchone() == (2,)
 
         # 1. Backup MUST include the WAL-committed row #3 when opened standalone
         backups = list(tmp_path.glob("wal_legacy.db.pre_001_m1_jobs_evaluation_and_identity_*.bak"))
@@ -745,12 +748,72 @@ async def test_migration_preserves_distinct_fragment_id_vacancies_and_wal_backup
             (3, "https://spa.example.com/careers#/jobs/303", "saved"),
         ]
     finally:
+        reader.close()
         await engine.dispose()
+
+
+async def test_m1_upgrade_rekeys_existing_vacancy_without_losing_application_history(
+    isolated_env: dict,
+    db_session: AsyncSession,
+    client: httpx.AsyncClient,
+) -> None:
+    profile = await create_profile_row(db_session, "identity-upgrade")
+    base_url = "https://spa.example.com/careers"
+    original_url = f"{base_url}#/jobs?ref=101"
+    applied = await create_job_row(
+        db_session,
+        profile.id,
+        title="Role 101",
+        company="SpaCo",
+        url=original_url,
+        status="applied",
+        applied_at=datetime(2026, 10, 1, tzinfo=UTC),
+        application_provenance="legacy_unverified",
+    )
+    applied.normalized_url = base_url
+    await db_session.commit()
+
+    # A reimport after the first fix could already have created a second key.
+    await create_job_row(
+        db_session,
+        profile.id,
+        title="Role 101",
+        company="SpaCo",
+        url=original_url,
+        description="Role details kept on reimport.",
+    )
+    await db_session.execute(text("DELETE FROM schema_migrations WHERE version = 2"))
+    await db_session.commit()
+
+    assert await run_migrations(isolated_env["engine"]) == [2]
+    assert await run_migrations(isolated_env["engine"]) == []
+
+    payload = {
+        "profile_name": "identity-upgrade",
+        "url": original_url,
+        "title": "Role 101",
+        "company": "SpaCo",
+        "description": "Role details kept on reimport.",
+    }
+    stored = (await client.get("/jobs", params={"profile": "identity-upgrade"})).json()
+    assert len(stored) == 1
+    assert stored[0]["description"] == payload["description"]
+    reimport = await client.post("/jobs", json=payload)
+    assert reimport.status_code == 201
+    assert reimport.json()["id"] == applied.id
+    assert reimport.json()["status"] == "applied"
+    assert reimport.json()["applied_at"] == stored[0]["applied_at"]
+    assert reimport.json()["application_provenance"] == "legacy_unverified"
+
+    other = await client.post("/jobs", json={**payload, "url": f"{base_url}#/jobs?ref=202"})
+    assert other.status_code == 201
+    assert other.json()["id"] != applied.id
 
 
 async def test_import_rejects_invalid_url_port_with_422_and_handles_concurrent_duplicate_imports(
     client: httpx.AsyncClient,
     db_session: AsyncSession,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     await create_profile_row(db_session, "import-edge-user")
 
@@ -787,6 +850,16 @@ async def test_import_rejects_invalid_url_port_with_422_and_handles_concurrent_d
         "description": "Concurrent import test description.",
     }
 
+    arrivals = asyncio.Barrier(2)
+    original_scalar = AsyncSession.scalar
+
+    async def synchronized_scalar(session: AsyncSession, statement, *args, **kwargs):
+        result = await original_scalar(session, statement, *args, **kwargs)
+        if result is None and "https://example.com/jobs/parallel-42" in statement.compile().params.values():
+            await asyncio.wait_for(arrivals.wait(), timeout=5)
+        return result
+
+    monkeypatch.setattr(AsyncSession, "scalar", synchronized_scalar)
     resp_a, resp_b = await asyncio.gather(
         client.post("/jobs", json=payload_a),
         client.post("/jobs", json=payload_b),

@@ -83,13 +83,11 @@ async def upsert_vacancy(
     Returns ``(job, created)``.
     """
     normalized_url = normalize_job_url(url)
-    result = await db.execute(
-        select(Job).where(
-            Job.profile_id == profile_id,
-            Job.normalized_url == normalized_url,
-        )
+    vacancy_query = select(Job).where(
+        Job.profile_id == profile_id,
+        Job.normalized_url == normalized_url,
     )
-    existing = result.scalar_one_or_none()
+    existing = await db.scalar(vacancy_query)
 
     now = datetime.now(UTC)
     if existing is None:
@@ -114,23 +112,19 @@ async def upsert_vacancy(
             evaluation_status="pending",
             updated_at=now,
         )
-        db.add(job)
         try:
+            async with db.begin_nested():
+                db.add(job)
+                await db.flush()
+        except IntegrityError:
+            # A savepoint keeps the caller's loaded profile usable on a concurrent insert.
+            existing = await db.scalar(vacancy_query)
+            if existing is None:
+                raise
+        else:
             await db.commit()
             await db.refresh(job)
             return job, True
-        except IntegrityError:
-            # Concurrent request inserted the same (profile_id, normalized_url) first
-            await db.rollback()
-            retry_result = await db.execute(
-                select(Job).where(
-                    Job.profile_id == profile_id,
-                    Job.normalized_url == normalized_url,
-                )
-            )
-            existing = retry_result.scalar_one_or_none()
-            if existing is None:
-                raise
 
     _apply_metadata_updates(
         existing,

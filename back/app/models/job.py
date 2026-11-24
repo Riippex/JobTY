@@ -5,8 +5,9 @@ from urllib.parse import urlsplit
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
-from app.models.db import Job
+from app.models.db import ApplicationAttempt, Job
 from app.models.profile import SalaryPeriod
+from app.plugins.base_board import SubmissionOutcomeType
 from app.services.url_normalizer import normalize_job_url
 
 VacancyStatus = Literal["saved", "shortlisted", "rejected", "manual_required", "applied"]
@@ -145,6 +146,64 @@ class JobResponse(BaseModel):
 class JobEvaluateResponse(BaseModel):
     job: JobResponse
     cached: bool
+
+
+class ApplicationAttemptResponse(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    id: int
+    job_id: int
+    profile_id: int
+    run_id: int | None = None
+    mode: Literal["assisted", "automatic", "manual"]
+    state: Literal[
+        "awaiting_approval",
+        "ready",
+        "submitting",
+        "confirmed",
+        "failed_before_submit",
+        "unknown",
+        "cancelled",
+    ]
+    outcome: SubmissionOutcomeType | None = None
+    approval_fingerprint: str | None = None
+    answers_json: dict[str, Any] = Field(default_factory=dict)
+    approved_at: datetime | None = None
+    submitted_at: datetime | None = None
+    completed_at: datetime | None = None
+    diagnostic: str | None = None
+    evidence_json: dict[str, Any] | None = None
+    created_at: datetime
+    updated_at: datetime | None = None
+
+
+class JobApproveRequest(BaseModel):
+    answers: dict[str, Any] = Field(default_factory=dict)
+    attempt_id: int | None = None
+
+
+class JobApplyRequest(BaseModel):
+    attempt_id: int | None = None
+
+
+class JobApplyResponse(BaseModel):
+    job: JobResponse
+    attempt: ApplicationAttemptResponse
+    outcome: SubmissionOutcomeType
+    executed: bool
+
+
+class JobMarkAppliedRequest(BaseModel):
+    note: str | None = None
+
+
+class JobReconcileRequest(BaseModel):
+    resolution: Literal["applied", "not_applied"]
+    note: str | None = None
+
+
+def serialize_attempt(attempt: ApplicationAttempt) -> ApplicationAttemptResponse:
+    return ApplicationAttemptResponse.model_validate(attempt)
 
 
 class JobUpdate(BaseModel):

@@ -1,4 +1,13 @@
-export type AgentRunStatus = "idle" | "running" | "stopping" | "stopped" | "error";
+export type AgentRunStatus =
+  | "idle"
+  | "running"
+  | "stopping"
+  | "stopped"
+  | "completed"
+  | "blocked"
+  | "failed"
+  | "interrupted"
+  | "error";
 
 export type AgentEvent =
   | {
@@ -110,6 +119,10 @@ const VALID_RUN_STATUSES: ReadonlySet<string> = new Set([
   "running",
   "stopping",
   "stopped",
+  "completed",
+  "blocked",
+  "failed",
+  "interrupted",
   "error",
 ]);
 
@@ -278,7 +291,13 @@ export function isJobsRefreshEvent(ev: AgentEvent): boolean {
     ev.event === "applied" ||
     ev.event === "scored" ||
     ev.event === "done" ||
-    (ev.event === "status" && (ev.status === "stopped" || ev.status === "error"))
+    (ev.event === "status" &&
+      (ev.status === "stopped" ||
+        ev.status === "completed" ||
+        ev.status === "blocked" ||
+        ev.status === "failed" ||
+        ev.status === "interrupted" ||
+        ev.status === "error"))
   );
 }
 

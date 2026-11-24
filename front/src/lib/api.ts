@@ -171,6 +171,27 @@ export function parseCVFromPDF(name: string): Promise<CVParsed> {
 
 // ---- Agent ----
 
+export type RunMode = "assisted" | "automatic";
+
+export interface EffectiveRunPolicy {
+  mode: RunMode;
+  sources: string[];
+  score_threshold: number;
+  max_applications: number;
+  max_evaluations: number;
+  max_discovery_per_source: number;
+  max_duration_seconds: number;
+}
+
+export interface RunPolicyOverrides {
+  sources?: string[];
+  score_threshold?: number;
+  max_applications?: number;
+  max_evaluations?: number;
+  max_discovery_per_source?: number;
+  max_duration_seconds?: number;
+}
+
 export interface CurrentJob {
   title: string;
   company: string;
@@ -180,22 +201,40 @@ export interface CurrentJob {
 
 export interface AgentStatusResponse {
   status: AgentRunStatus;
+  run_id?: number | null;
+  mode?: RunMode;
+  policy?: EffectiveRunPolicy | null;
   current_job: CurrentJob | null;
+  jobs_discovered?: number;
+  jobs_evaluated?: number;
   jobs_applied: number;
+  jobs_skipped?: number;
+  jobs_manual_required?: number;
   errors: string[];
   started_at: string | null;
   stopped_at: string | null;
   profile: string | null;
 }
 
+export interface StartAgentResponse {
+  detail: string;
+  run_id: number;
+  mode: RunMode;
+  policy: EffectiveRunPolicy;
+}
+
 export function fetchAgentStatus(): Promise<AgentStatusResponse> {
   return apiFetch<AgentStatusResponse>("/agent/status");
 }
 
-export function startAgent(profile_name: string): Promise<{ detail: string }> {
-  return apiFetch<{ detail: string }>("/agent/start", {
+export function startAgent(
+  profile_name: string,
+  mode: RunMode = "assisted",
+  overrides?: RunPolicyOverrides
+): Promise<StartAgentResponse> {
+  return apiFetch<StartAgentResponse>("/agent/start", {
     method: "POST",
-    body: JSON.stringify({ profile_name }),
+    body: JSON.stringify({ profile_name, mode, overrides }),
   });
 }
 
@@ -357,6 +396,115 @@ export function evaluateJob(
     {
       method: "POST",
       body: JSON.stringify({ force }),
+    }
+  );
+}
+
+export type SubmissionOutcomeType =
+  | "confirmed"
+  | "manual"
+  | "blocked"
+  | "failed"
+  | "unknown";
+
+export type AttemptState =
+  | "awaiting_approval"
+  | "ready"
+  | "submitting"
+  | "confirmed"
+  | "failed_before_submit"
+  | "unknown"
+  | "cancelled";
+
+export interface ApplicationAttempt {
+  id: number;
+  job_id: number;
+  profile_id: number;
+  run_id: number | null;
+  mode: "assisted" | "automatic" | "manual";
+  state: AttemptState;
+  outcome: SubmissionOutcomeType | null;
+  approval_fingerprint: string | null;
+  answers_json: Record<string, unknown>;
+  approved_at: string | null;
+  submitted_at: string | null;
+  completed_at: string | null;
+  diagnostic: string | null;
+  evidence_json: Record<string, unknown> | null;
+  created_at: string;
+  updated_at: string | null;
+}
+
+export interface JobApplyResponse {
+  job: Job;
+  attempt: ApplicationAttempt;
+  outcome: SubmissionOutcomeType;
+  executed: boolean;
+}
+
+export function fetchJobAttempts(
+  jobId: number,
+  profileName: string
+): Promise<ApplicationAttempt[]> {
+  return apiFetch<ApplicationAttempt[]>(
+    `/jobs/${jobId}/attempts?profile=${encodeURIComponent(profileName)}`
+  );
+}
+
+export function approveJob(
+  jobId: number,
+  profileName: string,
+  answers: Record<string, unknown> = {},
+  attemptId?: number
+): Promise<ApplicationAttempt> {
+  return apiFetch<ApplicationAttempt>(
+    `/jobs/${jobId}/approve?profile=${encodeURIComponent(profileName)}`,
+    {
+      method: "POST",
+      body: JSON.stringify({ answers, attempt_id: attemptId ?? null }),
+    }
+  );
+}
+
+export function applyJob(
+  jobId: number,
+  profileName: string,
+  attemptId?: number
+): Promise<JobApplyResponse> {
+  return apiFetch<JobApplyResponse>(
+    `/jobs/${jobId}/apply?profile=${encodeURIComponent(profileName)}`,
+    {
+      method: "POST",
+      body: JSON.stringify({ attempt_id: attemptId ?? null }),
+    }
+  );
+}
+
+export function markJobApplied(
+  jobId: number,
+  profileName: string,
+  note?: string
+): Promise<JobApplyResponse> {
+  return apiFetch<JobApplyResponse>(
+    `/jobs/${jobId}/mark-applied?profile=${encodeURIComponent(profileName)}`,
+    {
+      method: "POST",
+      body: JSON.stringify({ note: note ?? null }),
+    }
+  );
+}
+
+export function reconcileJobAttempt(
+  jobId: number,
+  profileName: string,
+  resolution: "applied" | "not_applied",
+  note?: string
+): Promise<JobApplyResponse> {
+  return apiFetch<JobApplyResponse>(
+    `/jobs/${jobId}/reconcile?profile=${encodeURIComponent(profileName)}`,
+    {
+      method: "POST",
+      body: JSON.stringify({ resolution, note: note ?? null }),
     }
   );
 }

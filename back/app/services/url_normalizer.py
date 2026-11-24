@@ -18,15 +18,10 @@ _TRACKING_EXACT_KEYS: frozenset[str] = frozenset(
         "msclkid",
         "mc_cid",
         "mc_eid",
-        "ref",
         "ref_src",
-        "referrer",
         "trk",
         "trkinfo",
         "trackingid",
-        "tk",
-        "campaign",
-        "campaignid",
     }
 )
 
@@ -39,11 +34,11 @@ def _is_tracking_param(key: str) -> bool:
 def _filter_query(raw_query: str) -> str:
     kept_params = [
         (k, v)
-        for k, v in parse_qsl(raw_query, keep_blank_values=False)
+        for k, v in parse_qsl(raw_query, keep_blank_values=True, errors="surrogateescape")
         if not _is_tracking_param(k)
     ]
-    kept_params.sort(key=lambda item: (item[0].lower(), item[0], item[1]))
-    return urlencode(kept_params, doseq=True)
+    kept_params.sort(key=lambda item: (item[0].lower(), item[0]))
+    return urlencode(kept_params, doseq=True, errors="surrogateescape")
 
 
 def _normalize_fragment(raw_fragment: str) -> str:
@@ -64,24 +59,25 @@ def normalize_job_url(url: str) -> str:
     if not cleaned:
         return ""
 
-    parts = urlsplit(cleaned)
+    try:
+        parts = urlsplit(cleaned)
+        port = parts.port
+    except ValueError:
+        # Keep malformed legacy URLs usable as exact identities.
+        return cleaned
+
     if not parts.scheme or not parts.netloc:
-        return cleaned.lower()
+        return cleaned
 
     scheme = parts.scheme.lower()
     hostname = (parts.hostname or "").lower()
     if not hostname:
-        return cleaned.lower()
-
-    try:
-        port = parts.port
-    except ValueError:
-        # Malformed port on a legacy row: preserve raw netloc safely rather than crashing
-        return cleaned.lower()
+        return cleaned
 
     if (scheme == "http" and port == 80) or (scheme == "https" and port == 443):
         port = None
-    netloc = f"{hostname}:{port}" if port else hostname
+    host = f"[{hostname}]" if parts.netloc.rsplit("@", 1)[-1].startswith("[") else hostname
+    netloc = f"{host}:{port}" if port is not None else host
 
     # Collapse redundant slashes and strip trailing slash except on root path
     raw_path = parts.path or "/"

@@ -6,6 +6,7 @@ requiring the user to delete ``back/data`` or Docker volumes.
 
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 import sqlite3
@@ -14,6 +15,7 @@ from contextlib import closing
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
+from uuid import uuid4
 
 from sqlalchemy import text
 from sqlalchemy.engine import Connection
@@ -59,7 +61,7 @@ def _backup_sqlite_file(engine: AsyncEngine, migration_name: str) -> Path | None
     db_path = Path(db_path_str)
     if not db_path.exists() or db_path.stat().st_size == 0:
         return None
-    stamp = datetime.now(UTC).strftime("%Y%m%dT%H%M%SZ")
+    stamp = datetime.now(UTC).strftime("%Y%m%dT%H%M%S%fZ")
     backup_path = db_path.with_name(f"{db_path.name}.pre_{migration_name}_{stamp}.bak")
     with (
         closing(sqlite3.connect(db_path)) as src_conn,
@@ -114,16 +116,7 @@ def _valid_score(value: Any) -> int | None:
     return None
 
 
-def _migrate_001_m1_jobs(conn: Connection) -> None:
-    """Add M1 evaluation/identity columns, migrate legacy statuses, merge duplicates."""
-    if not _table_exists(conn, "jobs"):
-        return
-
-    existing_cols = _table_columns(conn, "jobs")
-    for col_name, col_ddl in _M1_JOB_COLUMNS:
-        if col_name not in existing_cols:
-            conn.execute(text(f"ALTER TABLE jobs ADD COLUMN {col_name} {col_ddl}"))
-
+def _read_job_rows(conn: Connection) -> list[dict[str, Any]]:
     rows = conn.execute(
         text(
             """
@@ -137,10 +130,21 @@ def _migrate_001_m1_jobs(conn: Connection) -> None:
             """
         )
     ).mappings().all()
+    return [dict(row) for row in rows]
 
-    migrated_rows: list[dict[str, Any]] = []
-    for raw in rows:
-        row = dict(raw)
+
+def _migrate_001_m1_jobs(conn: Connection) -> None:
+    """Add M1 evaluation/identity columns, migrate legacy statuses, merge duplicates."""
+    if not _table_exists(conn, "jobs"):
+        return
+
+    existing_cols = _table_columns(conn, "jobs")
+    for col_name, col_ddl in _M1_JOB_COLUMNS:
+        if col_name not in existing_cols:
+            conn.execute(text(f"ALTER TABLE jobs ADD COLUMN {col_name} {col_ddl}"))
+
+    rows = _read_job_rows(conn)
+    for row in rows:
         row["normalized_url"] = (
             row["normalized_url"]
             if row["normalized_url"]
@@ -256,15 +260,27 @@ def _migrate_001_m1_jobs(conn: Connection) -> None:
         row["status"] = new_status
         row["score"] = score
         row["evaluation_status"] = eval_status
-        row["evaluation_json"] = eval_json
+        row["evaluation_json"] = json.dumps(eval_json) if eval_json is not None else None
         row["last_error"] = last_error
         row["legacy_status"] = legacy_status
         row["application_provenance"] = provenance
-        migrated_rows.append(row)
 
+    _merge_and_persist_job_rows(conn, rows)
+
+    conn.execute(
+        text(
+            """
+            CREATE UNIQUE INDEX IF NOT EXISTS uq_jobs_profile_normalized_url
+            ON jobs (profile_id, normalized_url)
+            """
+        )
+    )
+
+
+def _merge_and_persist_job_rows(conn: Connection, rows: list[dict[str, Any]]) -> None:
     # Conservatively merge duplicates on (profile_id, normalized_url)
     grouped: dict[tuple[int, str], list[dict[str, Any]]] = defaultdict(list)
-    for row in migrated_rows:
+    for row in rows:
         grouped[(int(row["profile_id"]), str(row["normalized_url"]))].append(row)
 
     duplicate_ids_to_delete: list[int] = []
@@ -309,7 +325,7 @@ def _migrate_001_m1_jobs(conn: Connection) -> None:
                 "job_type",
                 "legacy_status",
             ):
-                if not survivor.get(field) and dup.get(field):
+                if survivor[field] in (None, "") and dup[field] not in (None, ""):
                     survivor[field] = dup[field]
             if survivor["evaluation_status"] != "scored" and dup["evaluation_status"] == "scored":
                 survivor["evaluation_status"] = dup["evaluation_status"]
@@ -351,42 +367,102 @@ def _migrate_001_m1_jobs(conn: Connection) -> None:
                 WHERE id = :id
                 """
             ),
-            {
-                "id": row["id"],
-                "normalized_url": row["normalized_url"],
-                "source": row["source"],
-                "company": row["company"],
-                "title": row["title"],
-                "description": row["description"],
-                "location": row["location"],
-                "salary_text": row["salary_text"],
-                "salary_min": row["salary_min"],
-                "salary_max": row["salary_max"],
-                "salary_currency": row["salary_currency"],
-                "salary_period": row["salary_period"],
-                "remote": row["remote"],
-                "job_type": row["job_type"],
-                "score": row["score"],
-                "status": row["status"],
-                "evaluation_status": row["evaluation_status"],
-                "evaluation_json": (
-                    json.dumps(row["evaluation_json"])
-                    if row["evaluation_json"] is not None
-                    else None
-                ),
-                "evaluation_fingerprint": row["evaluation_fingerprint"],
-                "last_error": row["last_error"],
-                "legacy_status": row["legacy_status"],
-                "application_provenance": row["application_provenance"],
-                "applied_at": row["applied_at"],
-            },
+            row,
         )
 
+
+def _migrate_002_job_url_identity(conn: Connection) -> None:
+    """Refresh rows normalized before fragment and query identities were preserved."""
+    if not _table_exists(conn, "jobs"):
+        return
+
+    rows = _read_job_rows(conn)
+    prefix = f"migration-002:{uuid4().hex}:"
+    temporary_keys = []
+    for row in rows:
+        normalized = normalize_job_url(row["url"])
+        if normalized != row["normalized_url"]:
+            temporary_keys.append({"id": row["id"], "key": f"{prefix}{row['id']}"})
+            row["normalized_url"] = normalized
+
+    if temporary_keys:
+        # Release old keys before assigning new ones, keeping the unique index active.
+        conn.execute(text("UPDATE jobs SET normalized_url = :key WHERE id = :id"), temporary_keys)
+        _merge_and_persist_job_rows(conn, rows)
+
+
+def _migrate_003_m2_runs_and_attempts(conn: Connection) -> None:
+    """Create durable agent_runs and application_attempts tables and active-claim index."""
     conn.execute(
         text(
             """
-            CREATE UNIQUE INDEX IF NOT EXISTS uq_jobs_profile_normalized_url
-            ON jobs (profile_id, normalized_url)
+            CREATE TABLE IF NOT EXISTS agent_runs (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                profile_id INTEGER NOT NULL REFERENCES profiles(id),
+                profile_name TEXT NOT NULL,
+                mode TEXT NOT NULL DEFAULT 'assisted',
+                status TEXT NOT NULL DEFAULT 'running',
+                policy_json JSON NOT NULL DEFAULT '{}',
+                candidate_snapshot_json JSON NOT NULL DEFAULT '{}',
+                jobs_discovered INTEGER NOT NULL DEFAULT 0,
+                jobs_evaluated INTEGER NOT NULL DEFAULT 0,
+                jobs_applied INTEGER NOT NULL DEFAULT 0,
+                jobs_skipped INTEGER NOT NULL DEFAULT 0,
+                jobs_manual_required INTEGER NOT NULL DEFAULT 0,
+                errors_json JSON NOT NULL DEFAULT '[]',
+                last_error TEXT,
+                started_at DATETIME DEFAULT CURRENT_TIMESTAMP NOT NULL,
+                stopped_at DATETIME,
+                updated_at DATETIME
+            )
+            """
+        )
+    )
+    conn.execute(
+        text(
+            "CREATE INDEX IF NOT EXISTS ix_agent_runs_profile_id ON agent_runs (profile_id)"
+        )
+    )
+    conn.execute(
+        text(
+            """
+            CREATE TABLE IF NOT EXISTS application_attempts (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                job_id INTEGER NOT NULL REFERENCES jobs(id),
+                profile_id INTEGER NOT NULL REFERENCES profiles(id),
+                run_id INTEGER REFERENCES agent_runs(id),
+                mode TEXT NOT NULL DEFAULT 'assisted',
+                state TEXT NOT NULL DEFAULT 'awaiting_approval',
+                outcome TEXT,
+                approval_fingerprint TEXT,
+                answers_json JSON NOT NULL DEFAULT '{}',
+                approved_at DATETIME,
+                submitted_at DATETIME,
+                completed_at DATETIME,
+                diagnostic TEXT,
+                evidence_json JSON,
+                created_at DATETIME DEFAULT CURRENT_TIMESTAMP NOT NULL,
+                updated_at DATETIME
+            )
+            """
+        )
+    )
+    conn.execute(
+        text(
+            "CREATE INDEX IF NOT EXISTS ix_application_attempts_job_id ON application_attempts (job_id)"
+        )
+    )
+    conn.execute(
+        text(
+            "CREATE INDEX IF NOT EXISTS ix_application_attempts_profile_id ON application_attempts (profile_id)"
+        )
+    )
+    conn.execute(
+        text(
+            """
+            CREATE UNIQUE INDEX IF NOT EXISTS uq_attempts_active_submitting_per_job
+            ON application_attempts (job_id)
+            WHERE state = 'submitting'
             """
         )
     )
@@ -394,7 +470,68 @@ def _migrate_001_m1_jobs(conn: Connection) -> None:
 
 MIGRATIONS: list[tuple[int, str, Any]] = [
     (1, "001_m1_jobs_evaluation_and_identity", _migrate_001_m1_jobs),
+    (2, "002_preserve_job_url_identity", _migrate_002_job_url_identity),
+    (3, "003_m2_runs_and_attempts", _migrate_003_m2_runs_and_attempts),
 ]
+
+
+async def reconcile_interrupted_state(engine: AsyncEngine) -> dict[str, int]:
+    """On startup/restart, mark active runs interrupted and in-flight submits unknown."""
+    now_iso = datetime.now(UTC).isoformat()
+
+    def _reconcile(conn: Connection) -> dict[str, int]:
+        runs_interrupted = 0
+        attempts_marked_unknown = 0
+
+        if _table_exists(conn, "agent_runs"):
+            res_runs = conn.execute(
+                text(
+                    """
+                    UPDATE agent_runs
+                    SET status = 'interrupted',
+                        stopped_at = COALESCE(stopped_at, :now),
+                        updated_at = :now,
+                        last_error = COALESCE(last_error, 'Run interrupted by process restart')
+                    WHERE status IN ('running', 'stopping')
+                    """
+                ),
+                {"now": now_iso},
+            )
+            runs_interrupted = int(res_runs.rowcount or 0)
+
+        if _table_exists(conn, "application_attempts"):
+            res_attempts = conn.execute(
+                text(
+                    """
+                    UPDATE application_attempts
+                    SET state = 'unknown',
+                        outcome = 'unknown',
+                        updated_at = :now,
+                        diagnostic = COALESCE(
+                            diagnostic,
+                            'Submission was in progress when the process restarted — reconcile before retrying'
+                        )
+                    WHERE state = 'submitting'
+                    """
+                ),
+                {"now": now_iso},
+            )
+            attempts_marked_unknown = int(res_attempts.rowcount or 0)
+
+        return {
+            "runs_interrupted": runs_interrupted,
+            "attempts_marked_unknown": attempts_marked_unknown,
+        }
+
+    async with engine.begin() as conn:
+        counts = await conn.run_sync(_reconcile)
+    if counts["runs_interrupted"] or counts["attempts_marked_unknown"]:
+        logger.warning(
+            "Reconciled interrupted startup state: runs_interrupted=%d attempts_unknown=%d",
+            counts["runs_interrupted"],
+            counts["attempts_marked_unknown"],
+        )
+    return counts
 
 
 async def run_migrations(engine: AsyncEngine) -> list[int]:
@@ -416,7 +553,7 @@ async def run_migrations(engine: AsyncEngine) -> list[int]:
         return applied_now
 
     # Back up existing on-disk SQLite DB once before applying pending migrations
-    _backup_sqlite_file(engine, pending[0][1])
+    await asyncio.to_thread(_backup_sqlite_file, engine, pending[0][1])
 
     for version, name, migrate_fn in pending:
         def _apply_one(conn: Connection, fn=migrate_fn, v=version, n=name) -> None:

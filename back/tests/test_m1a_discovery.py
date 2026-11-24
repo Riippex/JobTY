@@ -442,7 +442,7 @@ async def test_runner_isolates_captcha_on_one_board_and_continues_healthy_board(
     )
     monkeypatch.setattr(agent_runner, "_build_plugins", lambda: [blocked, healthy])
 
-    await agent_runner.start_agent("runner-isolation")
+    await agent_runner.start_agent("runner-isolation", mode="automatic")
 
     # Healthy board still ran and applied even though the first board hit a CAPTCHA
     assert healthy.applied_urls == ["https://healthy.local/jobs/1"]

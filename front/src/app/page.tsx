@@ -8,6 +8,7 @@ import {
   startAgent,
   stopAgent,
   type AgentStatusResponse,
+  type RunMode,
 } from "@/lib/api";
 import Sidebar from "@/components/Sidebar";
 import AgentStatus from "@/components/AgentStatus";
@@ -197,8 +198,8 @@ export default function DashboardPage() {
     };
   }, []);
 
-  async function handleStart(profileName: string) {
-    await startAgent(profileName);
+  async function handleStart(profileName: string, mode: RunMode = "assisted") {
+    await startAgent(profileName, mode);
     const s = await fetchAgentStatus();
     setAgentStatus(s);
   }

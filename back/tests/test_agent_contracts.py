@@ -20,8 +20,15 @@ async def test_agent_status_idle_contract(client: httpx.AsyncClient) -> None:
     assert response.status_code == 200
     assert response.json() == {
         "status": "idle",
+        "run_id": None,
+        "mode": "assisted",
+        "policy": None,
         "current_job": None,
+        "jobs_discovered": 0,
+        "jobs_evaluated": 0,
         "jobs_applied": 0,
+        "jobs_skipped": 0,
+        "jobs_manual_required": 0,
         "errors": [],
         "started_at": None,
         "stopped_at": None,
@@ -108,7 +115,7 @@ async def test_runner_emits_profiled_iso_events_structured_current_job_and_persi
 
     monkeypatch.setattr(app_main, "broadcast", _capture_broadcast)
 
-    await agent_runner.start_agent("alice")
+    await agent_runner.start_agent("alice", mode="automatic")
 
     # Structured current_job contract observed while processing
     assert status_during_apply["status"] == "running"
