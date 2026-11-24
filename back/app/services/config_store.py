@@ -23,6 +23,17 @@ DEFAULT_CONFIG: dict = {
     "playwright_timeout": int(os.getenv("PLAYWRIGHT_TIMEOUT", "30000")),
     "max_applications_per_run": int(os.getenv("MAX_APPLICATIONS_PER_RUN", "10")),
     "enabled_boards": [b.strip() for b in os.getenv("ENABLED_BOARDS", "indeed,computrabajo").split(",")],
+    # Discovery API / feed sources (no browser scraping required)
+    "discovery_sources": [
+        s.strip()
+        for s in os.getenv("DISCOVERY_SOURCES", "remotive").split(",")
+        if s.strip()
+    ],
+    "greenhouse_boards": [
+        b.strip()
+        for b in os.getenv("GREENHOUSE_BOARDS", "").split(",")
+        if b.strip()
+    ],
     # Job board settings
     "computrabajo_country": os.getenv("COMPUTRABAJO_COUNTRY", "com.co"),
 }

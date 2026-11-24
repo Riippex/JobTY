@@ -4,6 +4,8 @@ import { useEffect, useState } from "react";
 import {
   ApiError,
   fetchJobs,
+  runDiscovery,
+  type DiscoveryRunResponse,
   type EvaluationStatus,
   type Job,
   type VacancyStatus,
@@ -158,6 +160,9 @@ export default function JobFeed({ activeProfileName, refreshKey = 0 }: JobFeedPr
   const [filter, setFilter] = useState<FilterType>("all");
   const [selectedJobId, setSelectedJobId] = useState<number | null>(null);
   const [showImport, setShowImport] = useState(false);
+  const [discovering, setDiscovering] = useState(false);
+  const [discoverySummary, setDiscoverySummary] = useState<DiscoveryRunResponse | null>(null);
+  const [discoveryError, setDiscoveryError] = useState<string | null>(null);
 
   const requestKey = activeProfileName
     ? `${activeProfileName}:${refreshKey}:${manualRefresh}`
@@ -236,6 +241,31 @@ export default function JobFeed({ activeProfileName, refreshKey = 0 }: JobFeedPr
     setManualRefresh((c) => c + 1);
   }
 
+  async function handleDiscover() {
+    if (!activeProfileName) return;
+    setDiscovering(true);
+    setDiscoveryError(null);
+    try {
+      const res = await runDiscovery({
+        profile_name: activeProfileName,
+        max_results_per_source: 20,
+        evaluate: false,
+      });
+      setDiscoverySummary(res);
+      setManualRefresh((c) => c + 1);
+    } catch (err) {
+      setDiscoveryError(
+        err instanceof ApiError
+          ? err.message
+          : err instanceof Error
+            ? err.message
+            : "Discovery failed"
+      );
+    } finally {
+      setDiscovering(false);
+    }
+  }
+
   function handleEvaluated(updatedJob?: Job) {
     if (updatedJob && state.profile === activeProfileName) {
       setState((prev) => ({
@@ -271,6 +301,19 @@ export default function JobFeed({ activeProfileName, refreshKey = 0 }: JobFeedPr
         <div className="flex items-center gap-2">
           <button
             type="button"
+            onClick={() => void handleDiscover()}
+            disabled={discovering}
+            className="text-xs font-medium px-2.5 py-1 rounded-lg transition-colors disabled:opacity-50"
+            style={{
+              background: "var(--bg-elevated)",
+              color: "var(--text-primary)",
+              border: "1px solid var(--border)",
+            }}
+          >
+            {discovering ? "Discovering..." : "Discover jobs"}
+          </button>
+          <button
+            type="button"
             onClick={() => setShowImport((prev) => !prev)}
             className="text-xs font-medium px-2.5 py-1 rounded-lg transition-colors"
             style={{
@@ -290,6 +333,47 @@ export default function JobFeed({ activeProfileName, refreshKey = 0 }: JobFeedPr
           </button>
         </div>
       </div>
+
+      {/* Discovery health banner */}
+      {discoveryError && (
+        <div
+          className="px-4 py-2 border-b text-xs text-red-400"
+          style={{ borderColor: "var(--border)" }}
+          role="alert"
+        >
+          Discovery error: {discoveryError}
+        </div>
+      )}
+      {discoverySummary && discoverySummary.profile_name === activeProfileName && (
+        <div
+          className="px-4 py-2 border-b text-xs flex flex-wrap items-center gap-2"
+          style={{
+            background: "var(--bg-elevated)",
+            borderColor: "var(--border)",
+            color: "var(--text-secondary)",
+          }}
+        >
+          <span>
+            Saved <strong>{discoverySummary.saved_count}</strong> ({discoverySummary.new_count} new)
+          </span>
+          {discoverySummary.source_results.map((sr) => (
+            <span
+              key={sr.source}
+              className="px-2 py-0.5 rounded-full"
+              style={{ background: "var(--bg-card)", color: "var(--text-primary)" }}
+              title={sr.message ?? undefined}
+            >
+              {sr.source}: {sr.status}
+              {sr.stale ? " (stale)" : sr.cached ? " (cached)" : ""}
+            </span>
+          ))}
+          <span style={{ color: "var(--text-muted)" }}>
+            Coverage — eligible: {discoverySummary.coverage_summary.eligible ?? 0}, unknown:{" "}
+            {discoverySummary.coverage_summary.unknown ?? 0}, excluded:{" "}
+            {discoverySummary.coverage_summary.ineligible ?? 0}
+          </span>
+        </div>
+      )}
 
       {/* Import form */}
       {showImport && (

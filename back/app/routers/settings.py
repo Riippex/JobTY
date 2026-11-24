@@ -38,6 +38,8 @@ class SettingsResponse(BaseModel):
     playwright_timeout: int
     max_applications_per_run: int
     enabled_boards: list[str]
+    discovery_sources: list[str]
+    greenhouse_boards: list[str]
     computrabajo_country: str
 
 
@@ -58,6 +60,8 @@ class SettingsUpdate(BaseModel):
     playwright_timeout: int | None = None
     max_applications_per_run: int | None = None
     enabled_boards: list[str] | None = None
+    discovery_sources: list[str] | None = None
+    greenhouse_boards: list[str] | None = None
     computrabajo_country: str | None = None
 
 

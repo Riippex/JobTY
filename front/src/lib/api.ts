@@ -222,6 +222,8 @@ export interface Settings {
   playwright_timeout: number;
   max_applications_per_run: number;
   enabled_boards: string[];
+  discovery_sources?: string[];
+  greenhouse_boards?: string[];
   computrabajo_country: string;
 }
 
@@ -357,4 +359,75 @@ export function evaluateJob(
       body: JSON.stringify({ force }),
     }
   );
+}
+
+// ---- Discovery ----
+
+export type SourceHealthStatus =
+  | "ok"
+  | "empty"
+  | "partial"
+  | "auth_required"
+  | "blocked"
+  | "rate_limited"
+  | "selector_changed"
+  | "invalid_payload"
+  | "network_error"
+  | "access_unverified";
+
+export interface SourceCapabilities {
+  can_discover: boolean;
+  can_apply: boolean;
+  requires_browser: boolean;
+  requires_auth: boolean;
+  attribution_required: boolean;
+  attribution_label: string | null;
+}
+
+export interface SourceHealth {
+  source: string;
+  status: SourceHealthStatus;
+  capabilities: SourceCapabilities;
+  configured: boolean;
+  last_checked_at: string | null;
+  last_success_at: string | null;
+  cached: boolean;
+  stale: boolean;
+  total_fetched: number;
+  matched_count: number;
+  queries_run: string[];
+  message: string | null;
+  retry_after_seconds: number | null;
+  coverage: Record<string, number>;
+}
+
+export interface DiscoveryRunPayload {
+  profile_name: string;
+  sources?: string[];
+  max_results_per_source?: number;
+  evaluate?: boolean;
+  greenhouse_boards?: string[];
+}
+
+export interface DiscoveryRunResponse {
+  profile_name: string;
+  saved_count: number;
+  new_count: number;
+  evaluated_count: number;
+  source_results: SourceHealth[];
+  jobs: Job[];
+  coverage_summary: Record<string, number>;
+}
+
+export function fetchDiscoverySources(): Promise<SourceHealth[]> {
+  return apiFetch<SourceHealth[]>("/discovery/sources");
+}
+
+export function runDiscovery(
+  payload: DiscoveryRunPayload
+): Promise<DiscoveryRunResponse> {
+  return apiFetch<DiscoveryRunResponse>("/discovery/run", {
+    method: "POST",
+    body: JSON.stringify(payload),
+  });
 }

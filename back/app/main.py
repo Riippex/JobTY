@@ -10,6 +10,7 @@ from app.database import init_db
 from app.routers import cv
 from app.routers import settings as settings_router
 from app.routers.agent import router as agent_router
+from app.routers.discovery import router as discovery_router
 from app.routers.jobs import router as jobs_router
 from app.routers.profiles import router as profiles_router
 
@@ -84,6 +85,7 @@ async def unhandled_exception_handler(request: Request, exc: Exception) -> JSONR
 app.include_router(profiles_router, prefix="/profiles")
 app.include_router(cv.router, prefix="/cv", tags=["cv"])
 app.include_router(agent_router, prefix="/agent")
+app.include_router(discovery_router, prefix="/discovery")
 app.include_router(jobs_router, prefix="/jobs")
 app.include_router(settings_router.router, prefix="/settings", tags=["settings"])
 

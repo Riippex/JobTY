@@ -295,20 +295,23 @@ async def _run_loop(profile_name: str, db: AsyncSession) -> None:
         try:
             listings = await board.search(keywords, locations, remote_only)
         except CaptchaDetectedError as exc:
-            logger.warning("CAPTCHA on %s — stopping agent: %s", board_name, exc)
-            _state["errors"].append(str(exc))
+            logger.warning("CAPTCHA on %s — isolating source and continuing remaining boards: %s", board_name, exc)
+            _state["errors"].append(f"{board_name} blocked (CAPTCHA): {exc}")
             await _broadcast(
-                _build_event("error", {"message": str(exc)}, profile=profile_name)
+                _build_event(
+                    "error",
+                    {"message": f"{board_name} blocked: {exc}", "source": board.source_id},
+                    profile=profile_name,
+                )
             )
-            _state["status"] = "stopping"
-            break
+            continue
         except Exception as exc:
             logger.error("Search on %s failed: %s", board_name, exc)
             _state["errors"].append(str(exc))
             await _broadcast(
                 _build_event(
                     "error",
-                    {"message": f"{board_name} search error: {exc}"},
+                    {"message": f"{board_name} search error: {exc}", "source": board.source_id},
                     profile=profile_name,
                 )
             )

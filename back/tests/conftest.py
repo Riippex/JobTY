@@ -19,9 +19,11 @@ from app import database
 from app import main as app_main
 from app.migrations import run_migrations
 from app.models.db import Base, Job, Profile
+from app.plugins import greenhouse as greenhouse_plugin
+from app.plugins import remotive as remotive_plugin
 from app.plugins.base_board import BaseJobBoard, JobListing
 from app.routers import profiles as profiles_router
-from app.services import agent_runner, config_store, cv_parser, llm_provider
+from app.services import agent_runner, config_store, cv_parser, discovery_service, llm_provider
 from app.services.url_normalizer import normalize_job_url
 
 
@@ -105,6 +107,7 @@ def _reset_runtime_singletons() -> None:
         }
     )
     agent_runner._plugin_registry.clear()
+    discovery_service.reset_source_health()
     llm_provider.reset_provider()
     app_main._ws_clients.clear()
 
@@ -130,6 +133,8 @@ async def isolated_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Async
 
     profiles_dir = tmp_path / "profiles"
     profiles_dir.mkdir(parents=True, exist_ok=True)
+    cache_dir = tmp_path / "cache"
+    cache_dir.mkdir(parents=True, exist_ok=True)
     config_path = tmp_path / "config.json"
 
     monkeypatch.setattr(database, "DATABASE_URL", db_url)
@@ -139,6 +144,8 @@ async def isolated_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Async
     monkeypatch.setattr(profiles_router, "PROFILES_DIR", profiles_dir)
     monkeypatch.setattr(cv_parser, "PROFILES_DIR", profiles_dir)
     monkeypatch.setattr(config_store, "CONFIG_PATH", config_path)
+    monkeypatch.setattr(remotive_plugin, "DEFAULT_CACHE_PATH", cache_dir / "remotive_snapshot.json")
+    monkeypatch.setattr(greenhouse_plugin, "DEFAULT_CACHE_DIR", cache_dir)
 
     async with test_engine.begin() as conn:
         await conn.run_sync(Base.metadata.create_all)
