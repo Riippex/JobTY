@@ -1,6 +1,9 @@
 from datetime import datetime
+from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field
+
+SalaryPeriod = Literal["year", "month", "hour"]
 
 
 class JobPreferences(BaseModel):
@@ -8,6 +11,8 @@ class JobPreferences(BaseModel):
     locations: list[str] = Field(default_factory=list)
     remote_only: bool = False
     min_salary: int | None = None
+    salary_currency: str | None = None
+    salary_period: SalaryPeriod | None = None
     max_applications_per_run: int = 10
     job_types: list[str] = Field(default_factory=list)
 

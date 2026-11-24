@@ -48,7 +48,8 @@ async def test_get_jobs_enforces_profile_isolation_and_payload_contract(
         company="Acme Corp",
         url="https://example.com/jobs/1",
         score=None,
-        status="pending",
+        status="saved",
+        evaluation_status="pending",
     )
     second_job = await create_job_row(
         db_session,
@@ -58,6 +59,7 @@ async def test_get_jobs_enforces_profile_isolation_and_payload_contract(
         url="https://example.com/jobs/2",
         score=88,
         status="applied",
+        evaluation_status="scored",
         applied_at=applied_time,
     )
     await create_job_row(
@@ -68,10 +70,10 @@ async def test_get_jobs_enforces_profile_isolation_and_payload_contract(
         url="https://example.com/jobs/bob",
         score=95,
         status="applied",
+        evaluation_status="scored",
         applied_at=applied_time,
     )
 
-    # First read
     response = await client.get("/jobs", params={"profile": "alice"})
     assert response.status_code == 200
     payload = response.json()
@@ -86,14 +88,15 @@ async def test_get_jobs_enforces_profile_isolation_and_payload_contract(
     assert newest["company"] == "Beta Labs"
     assert newest["score"] == 88
     assert newest["status"] == "applied"
-    assert newest["reason"] is None
+    assert newest["evaluation_status"] == "scored"
     assert newest["applied_at"] is not None
     assert datetime.fromisoformat(newest["applied_at"])
     assert datetime.fromisoformat(newest["created_at"])
 
     # Nullable score must serialize as JSON null, never 0
     assert oldest["score"] is None
-    assert oldest["status"] == "pending"
+    assert oldest["status"] == "saved"
+    assert oldest["evaluation_status"] == "pending"
     assert oldest["applied_at"] is None
 
     # Reload durability: a subsequent request still returns the exact seeded history
@@ -102,7 +105,7 @@ async def test_get_jobs_enforces_profile_isolation_and_payload_contract(
     assert reload_response.json() == payload
 
 
-async def test_get_jobs_normalizes_legacy_json_and_unknown_statuses_without_mutating_db(
+async def test_get_jobs_normalizes_unmigrated_legacy_statuses_without_mutating_db(
     client: httpx.AsyncClient,
     db_session: AsyncSession,
 ) -> None:
@@ -124,6 +127,7 @@ async def test_get_jobs_normalizes_legacy_json_and_unknown_statuses_without_muta
         url="https://example.com/jobs/legacy-json",
         score=82,
         status=legacy_json,
+        evaluation_status="scored",
     )
     unknown_row = await create_job_row(
         db_session,
@@ -133,6 +137,7 @@ async def test_get_jobs_normalizes_legacy_json_and_unknown_statuses_without_muta
         url="https://example.com/jobs/legacy-unknown",
         score=None,
         status="weird_old_state",
+        evaluation_status="pending",
     )
 
     response = await client.get("/jobs", params={"profile": "legacy-user"})
@@ -140,13 +145,13 @@ async def test_get_jobs_normalizes_legacy_json_and_unknown_statuses_without_muta
     by_id = {item["id"]: item for item in response.json()}
 
     # Legacy JSON score rows must never be reported as applied
-    assert by_id[legacy_row.id]["status"] == "pending"
+    assert by_id[legacy_row.id]["status"] == "saved"
     assert by_id[legacy_row.id]["score"] == 82
     assert "Strong Python match" in (by_id[legacy_row.id]["reason"] or "")
     assert "Needs AWS cert" in (by_id[legacy_row.id]["reason"] or "")
 
     # Unknown legacy status strings stay visible and safe
-    assert by_id[unknown_row.id]["status"] == "pending"
+    assert by_id[unknown_row.id]["status"] == "saved"
     assert by_id[unknown_row.id]["score"] is None
     assert by_id[unknown_row.id]["reason"] == "Legacy status: weird_old_state"
 

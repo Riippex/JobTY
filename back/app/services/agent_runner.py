@@ -30,7 +30,8 @@ from app.database import AsyncSessionLocal
 from app.models.db import Job, Profile
 from app.plugins.base_board import BaseJobBoard, CaptchaDetectedError, JobListing
 from app.services import config_store
-from app.services.job_scorer import score_job
+from app.services.job_scorer import evaluate_job
+from app.services.job_store import upsert_vacancy
 
 logger = logging.getLogger(__name__)
 
@@ -331,8 +332,21 @@ async def _process_job(
     db: AsyncSession,
     threshold: int,
 ) -> None:
-    """Score a single listing, apply if above threshold, persist result."""
+    """Persist discovery, evaluate against profile, and apply if eligible."""
     profile_name = profile.name
+
+    # Persist discovery BEFORE scoring so company, description, and metadata are retained
+    job_row, _ = await upsert_vacancy(
+        db,
+        profile_id=profile.id,
+        url=job.url,
+        title=job.title,
+        company=job.company,
+        description=job.description,
+        source=job.source or "board",
+        location=job.location or None,
+        salary_text=job.salary,
+    )
 
     # Announce discovery
     _state["current_job"] = {
@@ -354,37 +368,8 @@ async def _process_job(
         )
     )
 
-    # Score
-    try:
-        job_score = await score_job(
-            job_url=job.url,
-            job_title=job.title,
-            job_description=job.description,
-            profile_name=profile_name,
-            db=db,
-        )
-    except Exception as exc:
-        logger.warning("Scoring failed for %s: %s — using score=0", job.url, exc)
-        from app.services.job_scorer import JobScore  # noqa: PLC0415
-        job_score = JobScore(score=0, reasons=[], concerns=[str(exc)], recommendation="skip")
-
-    await _broadcast(
-        _build_event(
-            "job_scored",
-            {
-                "title": job.title,
-                "company": job.company,
-                "url": job.url,
-                "score": job_score.score,
-                "recommendation": job_score.recommendation,
-                "reasons": job_score.reasons,
-                "concerns": job_score.concerns,
-            },
-            profile=profile_name,
-        )
-    )
-
-    if job_score.score < threshold:
+    # Never resend a previously applied vacancy
+    if job_row.status == "applied":
         await _broadcast(
             _build_event(
                 "skipped",
@@ -392,15 +377,75 @@ async def _process_job(
                     "title": job.title,
                     "company": job.company,
                     "url": job.url,
-                    "score": job_score.score,
-                    "reason": "score too low",
+                    "score": job_row.score,
+                    "reason": "already applied",
+                },
+                profile=profile_name,
+            )
+        )
+        return
+
+    # Evaluate via fingerprinted cache + deterministic filters + LLM
+    evaluated, _ = await evaluate_job(job_row, profile, db, threshold=threshold)
+
+    if evaluated.evaluation_status in ("needs_profile", "failed"):
+        err_msg = evaluated.last_error or f"Evaluation {evaluated.evaluation_status}"
+        _state["errors"].append(err_msg)
+        await _broadcast(
+            _build_event(
+                "error",
+                {"message": err_msg, "job_url": job.url},
+                profile=profile_name,
+            )
+        )
+        return
+
+    eval_data = evaluated.evaluation_json or {}
+    await _broadcast(
+        _build_event(
+            "job_scored",
+            {
+                "title": job.title,
+                "company": job.company,
+                "url": job.url,
+                "score": evaluated.score,
+                "recommendation": eval_data.get("recommendation") or "",
+                "reasons": list(eval_data.get("reasons", [])),
+                "concerns": list(eval_data.get("concerns", [])),
+            },
+            profile=profile_name,
+        )
+    )
+
+    if (
+        evaluated.score is None
+        or evaluated.score < threshold
+        or evaluated.status == "rejected"
+    ):
+        skip_reason = (
+            "; ".join(eval_data.get("concerns", []))
+            if eval_data.get("deterministic_rejected")
+            else "score too low"
+        )
+        await _broadcast(
+            _build_event(
+                "skipped",
+                {
+                    "title": job.title,
+                    "company": job.company,
+                    "url": job.url,
+                    "score": evaluated.score,
+                    "reason": skip_reason,
                 },
                 profile=profile_name,
             )
         )
         logger.info(
-            "Skipped '%s' @ %s (score=%d < threshold=%d)",
-            job.title, job.company, job_score.score, threshold,
+            "Skipped '%s' @ %s (score=%s < threshold=%d)",
+            job.title,
+            job.company,
+            evaluated.score,
+            threshold,
         )
         return
 
@@ -450,8 +495,8 @@ async def _process_job(
     if applied:
         _state["jobs_applied"] += 1
 
-        # Persist to DB
-        await _persist_application(job, profile, job_score.score, db)
+        # Persist to DB without erasing evaluation details
+        await _persist_application(evaluated, db)
 
         await _broadcast(
             _build_event(
@@ -460,14 +505,17 @@ async def _process_job(
                     "title": job.title,
                     "company": job.company,
                     "url": job.url,
-                    "score": job_score.score,
+                    "score": evaluated.score,
                 },
                 profile=profile_name,
             )
         )
         logger.info(
-            "Applied to '%s' @ %s (score=%d) — total=%d",
-            job.title, job.company, job_score.score, _state["jobs_applied"],
+            "Applied to '%s' @ %s (score=%s) — total=%d",
+            job.title,
+            job.company,
+            evaluated.score,
+            _state["jobs_applied"],
         )
     else:
         await _broadcast(
@@ -477,7 +525,7 @@ async def _process_job(
                     "title": job.title,
                     "company": job.company,
                     "url": job.url,
-                    "score": job_score.score,
+                    "score": evaluated.score,
                     "reason": "apply returned False (no compatible form)",
                 },
                 profile=profile_name,
@@ -486,34 +534,15 @@ async def _process_job(
 
 
 async def _persist_application(
-    job: JobListing,
-    profile: Profile,
-    score: int,
+    job_row: Job,
     db: AsyncSession,
 ) -> None:
-    """Write or update the Job row to record a successful application."""
-    result = await db.execute(
-        select(Job).where(Job.profile_id == profile.id, Job.url == job.url)
-    )
-    job_row = result.scalar_one_or_none()
-
+    """Record a submitted application on an existing Job row without losing evaluation data."""
     now = datetime.now(UTC)
-    if job_row is None:
-        job_row = Job(
-            profile_id=profile.id,
-            url=job.url,
-            title=job.title,
-            company=job.company,
-            score=score,
-            status="applied",
-            applied_at=now,
-        )
-        db.add(job_row)
-    else:
-        job_row.status = "applied"
-        job_row.applied_at = now
-        job_row.score = score
-
+    job_row.status = "applied"
+    job_row.applied_at = now
+    job_row.application_provenance = "agent"
+    job_row.updated_at = now
     await db.commit()
 
 

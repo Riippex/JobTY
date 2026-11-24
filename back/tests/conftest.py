@@ -5,9 +5,10 @@ directories under pytest's tmp_path so local user data in back/data/ is never
 read or modified. No real LLM providers, browsers, or credentials are used.
 """
 
-from collections.abc import AsyncGenerator
+from collections.abc import AsyncGenerator, Callable
 from datetime import datetime
 from pathlib import Path
+from typing import Any
 
 import httpx
 import pytest
@@ -16,17 +17,29 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_asyn
 
 from app import database
 from app import main as app_main
+from app.migrations import run_migrations
 from app.models.db import Base, Job, Profile
 from app.plugins.base_board import BaseJobBoard, JobListing
 from app.routers import profiles as profiles_router
 from app.services import agent_runner, config_store, cv_parser, llm_provider
+from app.services.url_normalizer import normalize_job_url
 
 
 class FakeLLMProvider:
     """Deterministic fake LLM provider returning preconfigured structured objects."""
 
-    def __init__(self, responses: dict[type[BaseModel], BaseModel] | None = None) -> None:
+    def __init__(
+        self,
+        responses: dict[type[BaseModel], Any] | None = None,
+        *,
+        provider_name: str = "fake",
+        model_name: str = "fake-v1",
+        error: Exception | None = None,
+    ) -> None:
         self._responses = responses or {}
+        self._provider = provider_name
+        self._model = model_name
+        self._error = error
         self.calls: list[tuple[str, type[BaseModel]]] = []
 
     async def complete_structured(
@@ -34,10 +47,15 @@ class FakeLLMProvider:
         prompt: str,
         schema: type[BaseModel],
         system: str = "",
-    ) -> BaseModel:
+    ) -> Any:
         self.calls.append((prompt, schema))
+        if self._error is not None:
+            raise self._error
         if schema in self._responses:
-            return self._responses[schema]
+            value = self._responses[schema]
+            if isinstance(value, Callable):
+                return value(prompt, schema)
+            return value
         raise AssertionError(f"Unexpected schema requested from FakeLLMProvider: {schema}")
 
 
@@ -124,6 +142,7 @@ async def isolated_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Async
 
     async with test_engine.begin() as conn:
         await conn.run_sync(Base.metadata.create_all)
+    await run_migrations(test_engine)
 
     async def _override_get_db() -> AsyncGenerator[AsyncSession, None]:
         async with test_session_factory() as session:
@@ -138,6 +157,7 @@ async def isolated_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Async
             "session_factory": test_session_factory,
             "profiles_dir": profiles_dir,
             "config_path": config_path,
+            "db_path": db_path,
         }
     finally:
         app_main.app.dependency_overrides.clear()
@@ -173,6 +193,8 @@ async def create_profile_row(
             "locations": ["Remote"],
             "remote_only": True,
             "min_salary": None,
+            "salary_currency": None,
+            "salary_period": None,
             "max_applications_per_run": 5,
             "job_types": ["full-time"],
         },
@@ -191,18 +213,29 @@ async def create_job_row(
     title: str,
     company: str,
     url: str,
+    description: str = "",
+    source: str = "manual",
     score: int | None = None,
-    status: str = "pending",
+    status: str = "saved",
+    evaluation_status: str = "pending",
+    evaluation_json: dict | None = None,
     applied_at: datetime | None = None,
+    application_provenance: str | None = None,
 ) -> Job:
     job = Job(
         profile_id=profile_id,
         title=title,
         company=company,
         url=url,
+        normalized_url=normalize_job_url(url),
+        source=source,
+        description=description,
         score=score,
         status=status,
+        evaluation_status=evaluation_status,
+        evaluation_json=evaluation_json,
         applied_at=applied_at,
+        application_provenance=application_provenance,
     )
     session.add(job)
     await session.commit()

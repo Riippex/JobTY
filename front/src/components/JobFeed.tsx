@@ -1,10 +1,17 @@
 "use client";
 
 import { useEffect, useState } from "react";
-import { ApiError, fetchJobs, type Job, type JobStatus } from "@/lib/api";
-import CompanyCard from "./CompanyCard";
+import {
+  ApiError,
+  fetchJobs,
+  type EvaluationStatus,
+  type Job,
+  type VacancyStatus,
+} from "@/lib/api";
+import JobDetail from "./JobDetail";
+import JobImportForm from "./JobImportForm";
 
-type FilterType = "all" | JobStatus;
+type FilterType = "all" | VacancyStatus;
 
 interface JobFeedProps {
   activeProfileName: string | null;
@@ -62,7 +69,27 @@ function IconSkip() {
 
 // ── Badges ────────────────────────────────────────────────────────────────────
 
-function ScoreBadge({ score }: { score: number | null }) {
+function ScoreBadge({
+  score,
+  evaluationStatus,
+}: {
+  score: number | null;
+  evaluationStatus: EvaluationStatus;
+}) {
+  if (evaluationStatus === "needs_profile") {
+    return (
+      <span className="text-xs font-medium px-2 py-0.5 rounded-full text-amber-300 bg-amber-500/15">
+        Needs CV
+      </span>
+    );
+  }
+  if (evaluationStatus === "failed") {
+    return (
+      <span className="text-xs font-medium px-2 py-0.5 rounded-full text-red-400 bg-red-500/10">
+        Eval failed
+      </span>
+    );
+  }
   if (score === null) {
     return (
       <span className="text-xs font-medium px-2 py-0.5 rounded-full text-neutral-400 bg-neutral-500/10">
@@ -82,17 +109,25 @@ function ScoreBadge({ score }: { score: number | null }) {
   );
 }
 
-function StatusBadge({ status }: { status: JobStatus }) {
-  const styles: Record<JobStatus, string> = {
+function StatusBadge({ status }: { status: VacancyStatus }) {
+  const styles: Record<VacancyStatus, string> = {
+    saved: "text-neutral-300 bg-neutral-500/15",
+    shortlisted: "text-blue-400 bg-blue-500/15",
+    rejected: "text-orange-400 bg-orange-500/10",
+    manual_required: "text-amber-300 bg-amber-500/15",
     applied: "text-green-400 bg-green-500/10",
-    skipped: "text-orange-400 bg-orange-500/10",
-    pending: "text-neutral-400 bg-neutral-500/10",
-    error: "text-red-400 bg-red-500/10",
+  };
+  const labels: Record<VacancyStatus, string> = {
+    saved: "Saved",
+    shortlisted: "Shortlisted",
+    rejected: "Rejected",
+    manual_required: "Manual",
+    applied: "Applied",
   };
 
   return (
-    <span className={`text-xs capitalize px-2 py-0.5 rounded-full ${styles[status]}`}>
-      {status}
+    <span className={`text-xs px-2 py-0.5 rounded-full ${styles[status]}`}>
+      {labels[status]}
     </span>
   );
 }
@@ -122,6 +157,7 @@ export default function JobFeed({ activeProfileName, refreshKey = 0 }: JobFeedPr
   });
   const [filter, setFilter] = useState<FilterType>("all");
   const [selectedJobId, setSelectedJobId] = useState<number | null>(null);
+  const [showImport, setShowImport] = useState(false);
 
   const requestKey = activeProfileName
     ? `${activeProfileName}:${refreshKey}:${manualRefresh}`
@@ -158,7 +194,14 @@ export default function JobFeed({ activeProfileName, refreshKey = 0 }: JobFeedPr
   const jobs = state.profile === activeProfileName ? state.jobs : [];
   const error = state.profile === activeProfileName && !loading ? state.error : null;
 
-  const filters: FilterType[] = ["all", "applied", "skipped", "pending", "error"];
+  const filters: { id: FilterType; label: string }[] = [
+    { id: "all", label: "All" },
+    { id: "saved", label: "Saved" },
+    { id: "shortlisted", label: "Shortlisted" },
+    { id: "rejected", label: "Rejected" },
+    { id: "manual_required", label: "Manual" },
+    { id: "applied", label: "Applied" },
+  ];
   const filtered = filter === "all" ? jobs : jobs.filter((j) => j.status === filter);
 
   if (!activeProfileName) {
@@ -182,8 +225,26 @@ export default function JobFeed({ activeProfileName, refreshKey = 0 }: JobFeedPr
 
   function filterEmptyIcon() {
     if (filter === "applied") return <IconClipboard />;
-    if (filter === "skipped") return <IconSkip />;
+    if (filter === "rejected") return <IconSkip />;
     return <IconSearch />;
+  }
+
+  function handleImported(job: Job) {
+    setShowImport(false);
+    setSelectedJobId(job.id);
+    setFilter("all");
+    setManualRefresh((c) => c + 1);
+  }
+
+  function handleEvaluated(updatedJob?: Job) {
+    if (updatedJob && state.profile === activeProfileName) {
+      setState((prev) => ({
+        ...prev,
+        jobs: prev.jobs.map((j) => (j.id === updatedJob.id ? updatedJob : j)),
+      }));
+    } else {
+      setManualRefresh((c) => c + 1);
+    }
   }
 
   return (
@@ -207,15 +268,37 @@ export default function JobFeed({ activeProfileName, refreshKey = 0 }: JobFeedPr
             {activeProfileName}
           </span>
         </div>
-        <button
-          type="button"
-          onClick={() => setManualRefresh((c) => c + 1)}
-          className="text-xs px-2 py-1 rounded transition-colors hover:bg-(--hover-bg-strong)"
-          style={{ color: "var(--text-muted)" }}
-        >
-          Refresh
-        </button>
+        <div className="flex items-center gap-2">
+          <button
+            type="button"
+            onClick={() => setShowImport((prev) => !prev)}
+            className="text-xs font-medium px-2.5 py-1 rounded-lg transition-colors"
+            style={{
+              background: "var(--accent-glow)",
+              color: "var(--accent-light)",
+            }}
+          >
+            {showImport ? "Close import" : "+ Import job"}
+          </button>
+          <button
+            type="button"
+            onClick={() => setManualRefresh((c) => c + 1)}
+            className="text-xs px-2 py-1 rounded transition-colors hover:bg-(--hover-bg-strong)"
+            style={{ color: "var(--text-muted)" }}
+          >
+            Refresh
+          </button>
+        </div>
       </div>
+
+      {/* Import form */}
+      {showImport && (
+        <JobImportForm
+          profileName={activeProfileName}
+          onImported={handleImported}
+          onCancel={() => setShowImport(false)}
+        />
+      )}
 
       {/* Filters */}
       <div
@@ -223,28 +306,28 @@ export default function JobFeed({ activeProfileName, refreshKey = 0 }: JobFeedPr
         style={{ borderColor: "var(--border)" }}
       >
         {filters.map((f) => {
-          const count = f === "all" ? jobs.length : jobs.filter((j) => j.status === f).length;
-          const isActive = filter === f;
+          const count = f.id === "all" ? jobs.length : jobs.filter((j) => j.status === f.id).length;
+          const isActive = filter === f.id;
           return (
             <button
-              key={f}
+              key={f.id}
               type="button"
-              onClick={() => setFilter(f)}
-              className="text-xs px-3 py-1.5 rounded-lg font-medium capitalize transition-colors whitespace-nowrap"
+              onClick={() => setFilter(f.id)}
+              className="text-xs px-3 py-1.5 rounded-lg font-medium transition-colors whitespace-nowrap"
               style={
                 isActive
                   ? { background: "var(--accent-glow)", color: "var(--accent-light)" }
                   : { color: "var(--text-secondary)", background: "transparent" }
               }
             >
-              {f} {count > 0 && <span className="opacity-60">({count})</span>}
+              {f.label} {count > 0 && <span className="opacity-60">({count})</span>}
             </button>
           );
         })}
       </div>
 
       {/* Content */}
-      <div className="flex-1 overflow-y-auto" style={{ maxHeight: "480px" }}>
+      <div className="flex-1 overflow-y-auto" style={{ maxHeight: "560px" }}>
         {loading && (
           <div className="flex items-center justify-center py-12">
             <div
@@ -277,7 +360,7 @@ export default function JobFeed({ activeProfileName, refreshKey = 0 }: JobFeedPr
             </p>
             <p className="text-sm mt-1" style={{ color: "var(--text-muted)" }}>
               {jobs.length === 0
-                ? "Start the agent to begin finding and applying to jobs"
+                ? "Import a vacancy or start the agent to begin evaluating jobs"
                 : "Switch to a different filter to see results"}
             </p>
           </div>
@@ -297,7 +380,7 @@ export default function JobFeed({ activeProfileName, refreshKey = 0 }: JobFeedPr
                       <p className="text-sm font-medium truncate" style={{ color: "var(--text-primary)" }}>
                         {job.title}
                       </p>
-                      <ScoreBadge score={job.score} />
+                      <ScoreBadge score={job.score} evaluationStatus={job.evaluation_status} />
                     </div>
                     <p className="text-xs mt-0.5 truncate" style={{ color: "var(--text-secondary)" }}>
                       {job.company || "Unknown company"}
@@ -319,9 +402,11 @@ export default function JobFeed({ activeProfileName, refreshKey = 0 }: JobFeedPr
                 </div>
 
                 {selectedJobId === job.id && (
-                  <div className="mt-3" onClick={(e) => e.stopPropagation()}>
-                    <CompanyCard company={job.company} jobUrl={job.url} jobTitle={job.title} />
-                  </div>
+                  <JobDetail
+                    job={job}
+                    profileName={activeProfileName}
+                    onEvaluated={handleEvaluated}
+                  />
                 )}
               </li>
             ))}

@@ -54,11 +54,15 @@ async function apiFetch<T>(
 
 // ---- Profiles ----
 
+export type SalaryPeriod = "year" | "month" | "hour";
+
 export interface Preferences {
   keywords: string[];
   locations: string[];
   remote_only: boolean;
   min_salary: number | null;
+  salary_currency?: string | null;
+  salary_period?: SalaryPeriod | null;
   max_applications_per_run: number;
   job_types: string[];
 }
@@ -252,21 +256,105 @@ export function updateSettings(data: Partial<Settings>): Promise<Settings> {
 
 // ---- Jobs ----
 
-export type JobStatus = "applied" | "skipped" | "pending" | "error";
+export type VacancyStatus =
+  | "saved"
+  | "shortlisted"
+  | "rejected"
+  | "manual_required"
+  | "applied";
+export type JobStatus = VacancyStatus;
+export type EvaluationStatus = "pending" | "scored" | "needs_profile" | "failed";
+
+export interface JobEvaluationBreakdown {
+  score: number | null;
+  reasons: string[];
+  concerns: string[];
+  recommendation: "apply" | "skip" | "maybe" | null;
+  deterministic_notes: string[];
+  deterministic_rejected: boolean;
+  provider: string | null;
+  model: string | null;
+  prompt_version: string | null;
+  legacy: boolean;
+}
 
 export interface Job {
   id: number;
   profile_id: number;
+  url: string;
+  normalized_url: string;
+  source: string;
   title: string;
   company: string;
-  url: string;
+  description: string;
+  location: string | null;
+  salary_text: string | null;
+  salary_min: number | null;
+  salary_max: number | null;
+  salary_currency: string | null;
+  salary_period: SalaryPeriod | null;
+  remote: boolean | null;
+  job_type: string | null;
   score: number | null;
-  status: JobStatus;
+  status: VacancyStatus;
+  evaluation_status: EvaluationStatus;
+  evaluation: JobEvaluationBreakdown | null;
   reason: string | null;
+  last_error: string | null;
+  legacy_status: string | null;
+  application_provenance: string | null;
   applied_at: string | null;
   created_at: string;
+  updated_at: string | null;
+}
+
+export interface JobImportPayload {
+  profile_name: string;
+  url: string;
+  title: string;
+  company: string;
+  description: string;
+  source?: string;
+  location?: string | null;
+  salary_text?: string | null;
+  salary_min?: number | null;
+  salary_max?: number | null;
+  salary_currency?: string | null;
+  salary_period?: SalaryPeriod | null;
+  remote?: boolean | null;
+  job_type?: string | null;
+}
+
+export interface JobEvaluateResponse {
+  job: Job;
+  cached: boolean;
 }
 
 export function fetchJobs(profileName: string): Promise<Job[]> {
   return apiFetch<Job[]>(`/jobs?profile=${encodeURIComponent(profileName)}`);
+}
+
+export function fetchJobDetail(jobId: number, profileName: string): Promise<Job> {
+  return apiFetch<Job>(`/jobs/${jobId}?profile=${encodeURIComponent(profileName)}`);
+}
+
+export function importJob(payload: JobImportPayload): Promise<Job> {
+  return apiFetch<Job>("/jobs", {
+    method: "POST",
+    body: JSON.stringify(payload),
+  });
+}
+
+export function evaluateJob(
+  jobId: number,
+  profileName: string,
+  force = false
+): Promise<JobEvaluateResponse> {
+  return apiFetch<JobEvaluateResponse>(
+    `/jobs/${jobId}/evaluate?profile=${encodeURIComponent(profileName)}`,
+    {
+      method: "POST",
+      body: JSON.stringify({ force }),
+    }
+  );
 }
