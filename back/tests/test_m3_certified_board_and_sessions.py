@@ -440,7 +440,7 @@ async def test_m3_computrabajo_certified_apply_outcomes_shared_by_assisted_and_a
     # Case 3: Unsupported required screening questions -> manual (zero submit clicks!)
     questions_page = _FakePage(
         routes={detail_url: (detail_url, _fixture("detail_ok.html"))},
-        on_apply_click=(form_url, _fixture("form_unsupported_questions.html")),
+        on_apply_click=(form_url, _fixture("form_unsupported_questions.html").replace("OFFER002", "OFFER001")),
     )
     questions_board = ComputrabajoBoard(
         profile_name="m3-user",
@@ -1171,7 +1171,8 @@ async def test_m3_fields_and_submit_stay_scoped_to_application_form_ignoring_hea
     assert submit_clicks[0].startswith("form#apply-form >>")
     assert not any("header-search" in c for c in page.clicks)
 
-    # Page with ONLY a header search form and NO apply form -> manual (NEVER clicks Buscar!)
+    # Page with ONLY a header search form and NO apply form after clicking Aplicar:
+    # NEVER clicks Buscar, AND stays unknown + dispatched=True because Aplicar may have submitted!
     search_only_html = """<!DOCTYPE html>
     <html><body>
       <header>
@@ -1180,7 +1181,7 @@ async def test_m3_fields_and_submit_stay_scoped_to_application_form_ignoring_hea
           <button type="submit">Buscar</button>
         </form>
       </header>
-      <main><p>Oferta cerrada o formulario externo.</p></main>
+      <main><p>Procesando solicitud...</p></main>
     </body></html>
     """
     search_only_page = _FakePage(
@@ -1193,6 +1194,138 @@ async def test_m3_fields_and_submit_stay_scoped_to_application_form_ignoring_hea
         skip_delays=True,
     )
     so_res = await search_only_board.submit_application(listing, "", {})
-    assert so_res.outcome == "manual"
-    assert so_res.dispatched is False
+    assert so_res.outcome == "unknown"
+    assert so_res.dispatched is True
+    assert so_res.evidence["confirmation_verified"] is False
     assert not any("submit" in c or "buscar" in c for c in search_only_page.clicks)
+
+
+async def test_m3_processing_screen_after_apply_click_stays_unknown_and_blocks_retry(
+    client: httpx.AsyncClient,
+    db_session: AsyncSession,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Processing screen without form or confirmation after clicking Aplicar MUST be unknown + dispatched=True."""
+    await _seed_profile(db_session, "proc-screen-user")
+    detail_url = "https://co.computrabajo.com/ofertas-de-trabajo/oferta-python-OFFER555"
+    processing_html = "<!DOCTYPE html><html><body><main><h2>Procesando tu postulación…</h2></main></body></html>"
+
+    page = _FakePage(
+        routes={detail_url: (detail_url, _fixture("detail_ok.html"))},
+        on_apply_click=("https://co.computrabajo.com/ofertas-de-trabajo/aplicar/OFFER555", processing_html),
+    )
+    board = ComputrabajoBoard(
+        profile_name="proc-screen-user",
+        page_factory=_make_page_factory(page),
+        skip_delays=True,
+    )
+
+    job_id = (
+        await client.post(
+            "/jobs",
+            json={
+                "profile_name": "proc-screen-user",
+                "url": detail_url,
+                "title": "Python Dev",
+                "company": "Acme Tech Colombia",
+                "description": "FastAPI backend.",
+                "source": "computrabajo",
+            },
+        )
+    ).json()["id"]
+    attempt_id = (
+        await client.post(f"/jobs/{job_id}/approve", params={"profile": "proc-screen-user"})
+    ).json()["id"]
+
+    monkeypatch.setattr("app.routers.jobs.resolve_board_for_source", lambda *_a, **_kw: board)
+    apply_resp = await client.post(
+        f"/jobs/{job_id}/apply",
+        params={"profile": "proc-screen-user"},
+        json={"attempt_id": attempt_id},
+    )
+    assert apply_resp.status_code == 200
+    body = apply_resp.json()
+    assert body["outcome"] == "unknown"
+    assert body["attempt"]["state"] == "unknown"
+    assert body["job"]["status"] != "applied"
+
+    # Retrying without reconciling MUST fail with 409
+    retry_approve = await client.post(
+        f"/jobs/{job_id}/approve",
+        params={"profile": "proc-screen-user"},
+    )
+    assert retry_approve.status_code == 409
+
+
+async def test_m3_redirect_to_other_vacancy_form_aborts_before_submit_and_company_only_receipt_rejected(
+    isolated_env: dict,
+) -> None:
+    """Redirecting to vacancy B's form aborts BEFORE clicking Enviar; employer name alone NEVER confirms."""
+    vacancy_a_url = "https://co.computrabajo.com/ofertas-de-trabajo/oferta-python-OFFER001"
+    vacancy_b_form_url = "https://co.computrabajo.com/ofertas-de-trabajo/aplicar/OFFER002"
+    vacancy_b_form_html = _fixture("form_supported.html").replace("OFFER001", "OFFER002")
+
+    listing_a = JobListing(
+        url=vacancy_a_url,
+        title="Desarrollador Python Backend",
+        company="Acme Tech Colombia",
+        location="Bogotá",
+        description="Python",
+        source="computrabajo",
+    )
+
+    # 1. Aplicar on OFFER001 redirects to OFFER002's apply form -> MUST abort as manual with ZERO submit clicks!
+    redirect_page = _FakePage(
+        routes={vacancy_a_url: (vacancy_a_url, _fixture("detail_ok.html"))},
+        on_apply_click=(vacancy_b_form_url, vacancy_b_form_html),
+        on_submit_click=(
+            "https://co.computrabajo.com/ofertas-de-trabajo/postulacion-confirmada/OFFER002",
+            _fixture("confirmation_ok.html"),
+        ),
+    )
+    redirect_board = ComputrabajoBoard(
+        profile_name="redirect-guard-user",
+        page_factory=_make_page_factory(redirect_page),
+        skip_delays=True,
+    )
+    res = await redirect_board.submit_application(listing_a, "", {})
+    assert res.outcome == "manual"
+    assert res.dispatched is False
+    assert res.evidence["classification"] == "manual_vacancy_mismatch"
+    assert not any("submit" in c for c in redirect_page.clicks)
+
+    # 2. Generic confirmation mentioning ONLY the same employer name (no vacancy ID, no vacancy title) -> REJECTED!
+    company_only_receipt = """<!DOCTYPE html>
+    <html><body>
+      <section data-testid="apply-confirmation">
+        <h1>¡Tu postulación ha sido enviada!</h1>
+        <p>Hemos enviado tu hoja de vida a Acme Tech Colombia.</p>
+      </section>
+    </body></html>
+    """
+    assert verify_submission_confirmation(
+        company_only_receipt,
+        "https://co.computrabajo.com/confirmacion",
+        expected_url=vacancy_a_url,
+        expected_title=listing_a.title,
+        expected_company=listing_a.company,
+    ) == (False, None)
+
+    # Full flow check: submitting OFFER001 and getting a generic employer-only receipt -> MUST be 'unknown'!
+    generic_page = _FakePage(
+        routes={vacancy_a_url: (vacancy_a_url, _fixture("detail_ok.html"))},
+        on_apply_click=(
+            "https://co.computrabajo.com/ofertas-de-trabajo/aplicar/OFFER001",
+            _fixture("form_supported.html"),
+        ),
+        on_submit_click=("https://co.computrabajo.com/confirmacion", company_only_receipt),
+    )
+    generic_board = ComputrabajoBoard(
+        profile_name="generic-receipt-user",
+        page_factory=_make_page_factory(generic_page),
+        skip_delays=True,
+    )
+    gen_res = await generic_board.submit_application(listing_a, "", {})
+    assert gen_res.outcome == "unknown"
+    assert gen_res.dispatched is True
+    assert gen_res.evidence["confirmation_verified"] is False

@@ -108,6 +108,7 @@ ApplyClassification = Literal[
     "already_applied",
     "manual_external_ats",
     "manual_unsupported_questions",
+    "manual_vacancy_mismatch",
     "manual_no_form",
     "blocked_captcha",
     "blocked_auth_required",
@@ -733,6 +734,14 @@ class _FormFieldInspector(HTMLParser):
             return
 
         if t == "form":
+            form_offer_ids: set[str] = set()
+            for id_attr in ("data-offer-id", "data-job-id", "data-vacancy-id"):
+                val = attr_map.get(id_attr, "").strip()
+                if val:
+                    form_offer_ids.add(val)
+            act_oid = extract_offer_id(attr_map.get("action", "").strip())
+            if act_oid:
+                form_offer_ids.add(act_oid)
             form_entry: dict[str, Any] = {
                 "index": len(self.forms),
                 "id": attr_map.get("id", "").strip(),
@@ -742,6 +751,7 @@ class _FormFieldInspector(HTMLParser):
                 "classes": attr_map.get("class", "").strip(),
                 "testid": attr_map.get("data-testid", "").strip(),
                 "has_file_input": False,
+                "offer_ids": form_offer_ids,
                 "fields": [],
                 "labels": {},
                 "submit_buttons": [],
@@ -769,7 +779,12 @@ class _FormFieldInspector(HTMLParser):
             self._button_text_chunks = []
         elif t == "input":
             itype = attr_map.get("type", "text").lower()
-            if itype == "file":
+            if itype == "hidden":
+                hname = attr_map.get("name", "").strip().lower()
+                hval = attr_map.get("value", "").strip()
+                if hval and any(tok in hname for tok in ("offer", "oferta", "job", "vacan")):
+                    self._current_form["offer_ids"].add(hval)
+            elif itype == "file":
                 self._current_form["has_file_input"] = True
             elif itype == "submit":
                 self._current_form["submit_buttons"].append(
@@ -782,7 +797,7 @@ class _FormFieldInspector(HTMLParser):
                         "text": attr_map.get("value", "").strip(),
                     }
                 )
-            elif itype not in ("hidden", "button", "reset", "image"):
+            elif itype not in ("button", "reset", "image"):
                 required = (
                     "required" in raw_attr_map
                     or attr_map.get("aria-required", "").lower() == "true"
@@ -1078,6 +1093,34 @@ def classify_apply_page(
     form_selector = _build_form_selector(apply_form)
     submit_selector = _build_submit_selector(submit_button)
 
+    # Validate target vacancy identity BEFORE filling or submitting the form
+    target_id = (expected_offer_id or extract_offer_id(expected_url) or "").strip().lower()
+    if target_id:
+        observed_form_ids: set[str] = {
+            oid.strip().lower()
+            for oid in (apply_form.get("offer_ids") or set())
+            if str(oid).strip()
+        }
+        url_offer_id = (extract_offer_id(current_url) or "").strip().lower()
+        if url_offer_id:
+            observed_form_ids.add(url_offer_id)
+
+        if observed_form_ids and any(oid != target_id for oid in observed_form_ids):
+            return ApplyPageClassification(
+                kind="manual_vacancy_mismatch",
+                message=(
+                    f"Apply form belongs to a different vacancy ({', '.join(sorted(observed_form_ids))}) "
+                    f"than target '{target_id}' — submission aborted"
+                ),
+                form_selector=form_selector,
+                submit_selector=submit_selector,
+                evidence={
+                    "url": current_url,
+                    "expected_offer_id": target_id,
+                    "observed_offer_ids": sorted(observed_form_ids),
+                },
+            )
+
     answers_ci = {
         str(k).strip().lower(): str(v).strip()
         for k, v in (answers or {}).items()
@@ -1252,11 +1295,12 @@ def verify_submission_confirmation(
             return True, signal
 
     if not observed_url_id and not observed_dom_ids:
-        company_norm = _normalize_match_text(expected_company)
+        # Employer name alone is NEVER enough to prove which vacancy was confirmed.
+        # Require the specific vacancy title (and company match when known) when no offer ID is present.
         title_norm = _normalize_match_text(expected_title)
-        if company_norm and len(company_norm) >= 3 and company_norm in visible_norm:
-            return True, signal
+        company_norm = _normalize_match_text(expected_company)
         if title_norm and len(title_norm) >= 4 and title_norm in visible_norm:
-            return True, signal
+            if not company_norm or len(company_norm) < 3 or company_norm in visible_norm:
+                return True, signal
 
     return False, None

@@ -46,6 +46,7 @@ from app.plugins.computrabajo_parser import (
     classify_apply_page,
     detect_captcha,
     detect_session_state,
+    extract_offer_id,
     extract_result_urls,
     parse_detail_html,
     resolve_computrabajo_base_url,
@@ -475,6 +476,25 @@ class ComputrabajoBoard(BaseJobBoard):
                         evidence={"board": self.source_id, "url": page.url, "auth_required": True},
                     )
 
+                # Verify detail page actually belongs to the target vacancy before clicking Aplicar
+                target_offer_id = (job.source_job_id or extract_offer_id(job.url) or "").strip().lower()
+                detail_offer_id = (extract_offer_id(page.url) or "").strip().lower()
+                if target_offer_id and detail_offer_id and detail_offer_id != target_offer_id:
+                    return SubmissionResult(
+                        outcome="manual",
+                        dispatched=False,
+                        message=(
+                            f"Vacancy URL redirected to a different offer ({detail_offer_id}) "
+                            f"than target ({target_offer_id}) — review manually"
+                        ),
+                        evidence={
+                            "board": self.source_id,
+                            "url": page.url,
+                            "expected_offer_id": target_offer_id,
+                            "observed_offer_id": detail_offer_id,
+                        },
+                    )
+
                 # If vacancy already displays confirmed Postulado tag for this vacancy, never double-submit
                 already_confirmed, already_sig = verify_submission_confirmation(
                     detail_html,
@@ -570,10 +590,29 @@ class ComputrabajoBoard(BaseJobBoard):
                             "confirmation_verified": False,
                         },
                     )
+                if classification.kind == "manual_no_form":
+                    # After clicking Aplicar (which may be a one-click submit), an on-site page
+                    # with NEITHER a multi-step form NOR a verified confirmation is uncertain
+                    # (e.g. a processing/spinner screen). Keep dispatched=True & outcome='unknown'
+                    # so JobTY NEVER automatically retries a potentially sent application!
+                    return SubmissionResult(
+                        outcome="unknown",
+                        dispatched=True,
+                        message=(
+                            "Clicked Apply on Computrabajo and landed on an ambiguous page with "
+                            "neither an application form nor verified confirmation — reconcile before retrying"
+                        ),
+                        evidence={
+                            "board": self.source_id,
+                            "classification": classification.kind,
+                            "confirmation_verified": False,
+                            **classification.evidence,
+                        },
+                    )
                 if classification.kind in (
                     "manual_external_ats",
                     "manual_unsupported_questions",
-                    "manual_no_form",
+                    "manual_vacancy_mismatch",
                 ):
                     dispatched = False
                     return SubmissionResult(
