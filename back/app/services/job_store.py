@@ -3,10 +3,56 @@
 from datetime import UTC, datetime
 
 from sqlalchemy import select
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.models.db import Job
 from app.services.url_normalizer import normalize_job_url
+
+
+def _apply_metadata_updates(
+    existing: Job,
+    *,
+    title: str,
+    company: str,
+    description: str,
+    source: str,
+    location: str | None,
+    salary_text: str | None,
+    salary_min: int | None,
+    salary_max: int | None,
+    salary_currency: str | None,
+    salary_period: str | None,
+    remote: bool | None,
+    job_type: str | None,
+    now: datetime,
+) -> None:
+    """Update metadata conservatively without erasing application history."""
+    if title:
+        existing.title = title
+    if company:
+        existing.company = company
+    if description:
+        existing.description = description
+    if source and not existing.source:
+        existing.source = source
+    if location is not None:
+        existing.location = location
+    if salary_text is not None:
+        existing.salary_text = salary_text
+    if salary_min is not None:
+        existing.salary_min = salary_min
+    if salary_max is not None:
+        existing.salary_max = salary_max
+    if salary_currency is not None:
+        existing.salary_currency = salary_currency
+    if salary_period is not None:
+        existing.salary_period = salary_period
+    if remote is not None:
+        existing.remote = remote
+    if job_type is not None:
+        existing.job_type = job_type
+    existing.updated_at = now
 
 
 async def upsert_vacancy(
@@ -31,7 +77,8 @@ async def upsert_vacancy(
 
     Deduplicates on ``(profile_id, normalized_url)`` while preserving the
     original URL and never erasing existing application history (``status``,
-    ``applied_at``, ``application_provenance``).
+    ``applied_at``, ``application_provenance``). Safely handles concurrent
+    inserts for the same vacancy without returning a 500 IntegrityError.
 
     Returns ``(job, created)``.
     """
@@ -68,37 +115,39 @@ async def upsert_vacancy(
             updated_at=now,
         )
         db.add(job)
-        await db.commit()
-        await db.refresh(job)
-        return job, True
+        try:
+            await db.commit()
+            await db.refresh(job)
+            return job, True
+        except IntegrityError:
+            # Concurrent request inserted the same (profile_id, normalized_url) first
+            await db.rollback()
+            retry_result = await db.execute(
+                select(Job).where(
+                    Job.profile_id == profile_id,
+                    Job.normalized_url == normalized_url,
+                )
+            )
+            existing = retry_result.scalar_one_or_none()
+            if existing is None:
+                raise
 
-    # Update metadata conservatively without erasing application history
-    if title:
-        existing.title = title
-    if company:
-        existing.company = company
-    if description:
-        existing.description = description
-    if source and not existing.source:
-        existing.source = source
-    if location is not None:
-        existing.location = location
-    if salary_text is not None:
-        existing.salary_text = salary_text
-    if salary_min is not None:
-        existing.salary_min = salary_min
-    if salary_max is not None:
-        existing.salary_max = salary_max
-    if salary_currency is not None:
-        existing.salary_currency = salary_currency
-    if salary_period is not None:
-        existing.salary_period = salary_period
-    if remote is not None:
-        existing.remote = remote
-    if job_type is not None:
-        existing.job_type = job_type
-    existing.updated_at = now
-
+    _apply_metadata_updates(
+        existing,
+        title=title,
+        company=company,
+        description=description,
+        source=source,
+        location=location,
+        salary_text=salary_text,
+        salary_min=salary_min,
+        salary_max=salary_max,
+        salary_currency=salary_currency,
+        salary_period=salary_period,
+        remote=remote,
+        job_type=job_type,
+        now=now,
+    )
     await db.commit()
     await db.refresh(existing)
     return existing, False

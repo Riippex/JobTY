@@ -74,8 +74,12 @@ class JobImportRequest(BaseModel):
     @classmethod
     def _validate_http_url(cls, value: str) -> str:
         parsed = urlsplit(value)
-        if parsed.scheme.lower() not in {"http", "https"} or not parsed.netloc:
+        if parsed.scheme.lower() not in {"http", "https"} or not parsed.netloc or not parsed.hostname:
             raise ValueError("URL must be a valid http:// or https:// address")
+        try:
+            _ = parsed.port
+        except ValueError as exc:
+            raise ValueError(f"URL contains an invalid port: {exc}") from exc
         return value
 
     @field_validator("location", "salary_text", "salary_currency", "job_type")

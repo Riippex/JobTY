@@ -1,8 +1,9 @@
 """Canonical URL normalization for vacancy deduplication.
 
 Preserves original URLs separately in the database while stripping only known
-tracking parameters and fragments so distinct listings (which rely on query IDs
-like ``jk``, ``vjk``, ``id``, ``jobId``, ``gh_jid``) are never collapsed.
+tracking parameters so distinct listings (including query IDs like ``jk``,
+``vjk``, ``id``, ``jobId``, ``gh_jid`` and fragment-based SPA job IDs like
+``#/jobs/123`` or ``#job-456``) are never collapsed.
 """
 
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
@@ -35,6 +36,28 @@ def _is_tracking_param(key: str) -> bool:
     return lowered.startswith("utm_") or lowered in _TRACKING_EXACT_KEYS
 
 
+def _filter_query(raw_query: str) -> str:
+    kept_params = [
+        (k, v)
+        for k, v in parse_qsl(raw_query, keep_blank_values=False)
+        if not _is_tracking_param(k)
+    ]
+    kept_params.sort(key=lambda item: (item[0].lower(), item[0], item[1]))
+    return urlencode(kept_params, doseq=True)
+
+
+def _normalize_fragment(raw_fragment: str) -> str:
+    """Preserve fragment identity while stripping tracking params inside hash routes."""
+    fragment = raw_fragment.strip()
+    if not fragment:
+        return ""
+    if "?" in fragment:
+        frag_path, frag_query = fragment.split("?", 1)
+        cleaned_query = _filter_query(frag_query)
+        return f"{frag_path}?{cleaned_query}" if cleaned_query else frag_path
+    return fragment
+
+
 def normalize_job_url(url: str) -> str:
     """Return a canonical identity string for *url* without dropping job IDs."""
     cleaned = url.strip()
@@ -47,7 +70,15 @@ def normalize_job_url(url: str) -> str:
 
     scheme = parts.scheme.lower()
     hostname = (parts.hostname or "").lower()
-    port = parts.port
+    if not hostname:
+        return cleaned.lower()
+
+    try:
+        port = parts.port
+    except ValueError:
+        # Malformed port on a legacy row: preserve raw netloc safely rather than crashing
+        return cleaned.lower()
+
     if (scheme == "http" and port == 80) or (scheme == "https" and port == 443):
         port = None
     netloc = f"{hostname}:{port}" if port else hostname
@@ -58,12 +89,7 @@ def normalize_job_url(url: str) -> str:
         raw_path = raw_path.replace("//", "/")
     path = raw_path.rstrip("/") or "/"
 
-    kept_params = [
-        (k, v)
-        for k, v in parse_qsl(parts.query, keep_blank_values=False)
-        if not _is_tracking_param(k)
-    ]
-    kept_params.sort(key=lambda item: (item[0].lower(), item[0], item[1]))
-    query = urlencode(kept_params, doseq=True)
+    query = _filter_query(parts.query)
+    fragment = _normalize_fragment(parts.fragment)
 
-    return urlunsplit((scheme, netloc, path, query, ""))
+    return urlunsplit((scheme, netloc, path, query, fragment))

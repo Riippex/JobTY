@@ -10,7 +10,11 @@ DATABASE_URL = os.getenv("DATABASE_URL", "sqlite+aiosqlite:///./data/jobty.db")
 
 # check_same_thread is only relevant for SQLite sync driver, but we pass it via
 # connect_args to avoid SQLAlchemy warnings on some versions.
-connect_args = {"check_same_thread": False} if DATABASE_URL.startswith("sqlite") else {}
+connect_args = (
+    {"check_same_thread": False, "timeout": 30}
+    if DATABASE_URL.startswith("sqlite")
+    else {}
+)
 
 engine = create_async_engine(DATABASE_URL, connect_args=connect_args, echo=False)
 

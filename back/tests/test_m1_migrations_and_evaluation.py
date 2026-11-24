@@ -1,7 +1,9 @@
 """M1 behavioral tests: migrations, legacy preservation, import, evaluation & cache."""
 
+import asyncio
 import json
 import sqlite3
+from contextlib import closing
 from datetime import UTC, datetime
 from pathlib import Path
 
@@ -20,14 +22,24 @@ from app.services.url_normalizer import normalize_job_url
 from tests.conftest import FakeJobBoard, FakeLLMProvider, create_job_row, create_profile_row
 
 
-def test_normalize_job_url_strips_tracking_params_but_preserves_job_ids() -> None:
-    url_a = "HTTPS://Example.COM/viewjob/?jk=abc123&utm_source=email&fbclid=zzz#top"
+def test_normalize_job_url_strips_tracking_params_but_preserves_job_ids_and_fragments() -> None:
+    url_a = "HTTPS://Example.COM/viewjob/?jk=abc123&utm_source=email&fbclid=zzz"
     url_b = "https://example.com/viewjob?jk=abc123&trk=feed"
     url_other = "https://example.com/viewjob?jk=def456&utm_source=email"
 
     assert normalize_job_url(url_a) == normalize_job_url(url_b)
     assert normalize_job_url(url_a) == "https://example.com/viewjob?jk=abc123"
     assert normalize_job_url(url_a) != normalize_job_url(url_other)
+
+    # Fragment-based SPA vacancy IDs MUST stay distinct
+    frag_a = "https://careers.example.com/openings#/jobs/101?utm_source=linkedin"
+    frag_a_clean = "https://careers.example.com/openings#/jobs/101"
+    frag_b = "https://careers.example.com/openings#/jobs/202"
+    assert normalize_job_url(frag_a) == normalize_job_url(frag_a_clean)
+    assert normalize_job_url(frag_a) != normalize_job_url(frag_b)
+    assert normalize_job_url("https://example.com/jobs#job-1") != normalize_job_url(
+        "https://example.com/jobs#job-2"
+    )
 
 
 async def test_versioned_migration_preserves_legacy_data_merges_duplicates_and_is_idempotent(
@@ -632,3 +644,157 @@ async def test_runner_persists_discovered_job_with_company_and_description_befor
     row = (await db_session.execute(select(Job).where(Job.id == jobs[0]["id"]))).scalar_one()
     assert row.company == "PersistCo"
     assert row.description == "Full description preserved before evaluation."
+
+
+async def test_migration_preserves_distinct_fragment_id_vacancies_and_wal_backup_rows(
+    tmp_path: Path,
+) -> None:
+    """Fragment-ID vacancies stay distinct and WAL-committed rows survive pre-migration backup."""
+    legacy_db = tmp_path / "wal_legacy.db"
+    with closing(sqlite3.connect(legacy_db)) as conn:
+        conn.execute("PRAGMA journal_mode=WAL")
+        # Prevent auto-checkpoint so committed rows remain exclusively in -wal
+        conn.execute("PRAGMA wal_autocheckpoint=0")
+        conn.executescript(
+            """
+            CREATE TABLE profiles (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                name VARCHAR NOT NULL UNIQUE,
+                preferences JSON NOT NULL,
+                is_active BOOLEAN NOT NULL,
+                created_at DATETIME DEFAULT CURRENT_TIMESTAMP NOT NULL
+            );
+            CREATE TABLE jobs (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                profile_id INTEGER NOT NULL,
+                url VARCHAR NOT NULL,
+                company VARCHAR NOT NULL,
+                title VARCHAR NOT NULL,
+                score INTEGER,
+                status VARCHAR NOT NULL,
+                applied_at DATETIME,
+                created_at DATETIME DEFAULT CURRENT_TIMESTAMP NOT NULL
+            );
+            """
+        )
+        conn.execute(
+            "INSERT INTO profiles (id, name, preferences, is_active) VALUES (1, 'wal-user', '{}', 1)"
+        )
+        conn.execute(
+            """
+            INSERT INTO jobs (id, profile_id, url, company, title, score, status, applied_at)
+            VALUES (1, 1, 'https://spa.example.com/careers#/jobs/101', 'SpaCo', 'Role 101', 90, 'applied', '2026-10-01T10:00:00+00:00')
+            """
+        )
+        conn.execute(
+            """
+            INSERT INTO jobs (id, profile_id, url, company, title, score, status, applied_at)
+            VALUES (2, 1, 'https://spa.example.com/careers#/jobs/202', 'SpaCo', 'Role 202', NULL, 'pending', NULL)
+            """
+        )
+        conn.commit()
+
+    # Keep a read transaction open in WAL mode so the -wal file cannot be checkpointed away
+    reader = sqlite3.connect(legacy_db)
+    reader.execute("BEGIN")
+    reader.execute("SELECT COUNT(*) FROM jobs").fetchone()
+
+    # Insert one more committed row into -wal while the reader holds an older snapshot
+    with closing(sqlite3.connect(legacy_db)) as writer:
+        writer.execute("PRAGMA wal_autocheckpoint=0")
+        writer.execute(
+            """
+            INSERT INTO jobs (id, profile_id, url, company, title, score, status, applied_at)
+            VALUES (3, 1, 'https://spa.example.com/careers#/jobs/303', 'WalCo', 'WAL Committed Role', NULL, 'pending', NULL)
+            """
+        )
+        writer.commit()
+
+    # Confirm the -wal file exists and holds uncheckpointed data before migration
+    wal_file = tmp_path / "wal_legacy.db-wal"
+    assert wal_file.exists() and wal_file.stat().st_size > 0
+
+    reader.rollback()
+    reader.close()
+
+    engine = create_async_engine(f"sqlite+aiosqlite:///{legacy_db.as_posix()}")
+    try:
+        applied = await run_migrations(engine)
+        assert applied == [1]
+
+        # 1. Backup MUST include the WAL-committed row #3 when opened standalone
+        backups = list(tmp_path.glob("wal_legacy.db.pre_001_m1_jobs_evaluation_and_identity_*.bak"))
+        assert len(backups) == 1
+        with closing(sqlite3.connect(backups[0])) as bak_conn:
+            bak_ids = [
+                row[0]
+                for row in bak_conn.execute("SELECT id FROM jobs ORDER BY id ASC").fetchall()
+            ]
+        assert bak_ids == [1, 2, 3]
+
+        # 2. All three fragment-ID vacancies MUST survive migration without collapsing
+        async with engine.connect() as aconn:
+            rows = (
+                await aconn.execute(
+                    text("SELECT id, normalized_url, status FROM jobs ORDER BY id ASC")
+                )
+            ).mappings().all()
+        assert [(r["id"], r["normalized_url"], r["status"]) for r in rows] == [
+            (1, "https://spa.example.com/careers#/jobs/101", "applied"),
+            (2, "https://spa.example.com/careers#/jobs/202", "saved"),
+            (3, "https://spa.example.com/careers#/jobs/303", "saved"),
+        ]
+    finally:
+        await engine.dispose()
+
+
+async def test_import_rejects_invalid_url_port_with_422_and_handles_concurrent_duplicate_imports(
+    client: httpx.AsyncClient,
+    db_session: AsyncSession,
+) -> None:
+    await create_profile_row(db_session, "import-edge-user")
+
+    # 1. Invalid URL ports must return 422 validation error, never 500
+    for bad_url in (
+        "https://example.com:99999/jobs/1",
+        "https://example.com:abc/jobs/2",
+    ):
+        resp = await client.post(
+            "/jobs",
+            json={
+                "profile_name": "import-edge-user",
+                "url": bad_url,
+                "title": "Engineer",
+                "company": "Acme",
+                "description": "Role description",
+            },
+        )
+        assert resp.status_code == 422
+
+    # 2. Parallel imports of the same vacancy must both succeed without 500
+    payload_a = {
+        "profile_name": "import-edge-user",
+        "url": "https://example.com/jobs/parallel-42?utm_source=one",
+        "title": "Parallel Engineer",
+        "company": "RaceCo",
+        "description": "Concurrent import test description.",
+    }
+    payload_b = {
+        "profile_name": "import-edge-user",
+        "url": "https://example.com/jobs/parallel-42?fbclid=two",
+        "title": "Parallel Engineer",
+        "company": "RaceCo",
+        "description": "Concurrent import test description.",
+    }
+
+    resp_a, resp_b = await asyncio.gather(
+        client.post("/jobs", json=payload_a),
+        client.post("/jobs", json=payload_b),
+    )
+    assert resp_a.status_code == 201
+    assert resp_b.status_code == 201
+    assert resp_a.json()["id"] == resp_b.json()["id"]
+
+    jobs = (await client.get("/jobs", params={"profile": "import-edge-user"})).json()
+    assert len(jobs) == 1
+    assert jobs[0]["normalized_url"] == "https://example.com/jobs/parallel-42"

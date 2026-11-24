@@ -117,7 +117,7 @@ async def isolated_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Async
 
     test_engine = create_async_engine(
         db_url,
-        connect_args={"check_same_thread": False},
+        connect_args={"check_same_thread": False, "timeout": 30},
         echo=False,
     )
     test_session_factory = async_sessionmaker(

@@ -8,8 +8,9 @@ from __future__ import annotations
 
 import json
 import logging
-import shutil
+import sqlite3
 from collections import defaultdict
+from contextlib import closing
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -47,7 +48,11 @@ _M1_JOB_COLUMNS: list[tuple[str, str]] = [
 
 
 def _backup_sqlite_file(engine: AsyncEngine, migration_name: str) -> Path | None:
-    """Create a sibling backup copy of an on-disk SQLite DB before migrating."""
+    """Create a consistent sibling backup of an on-disk SQLite DB before migrating.
+
+    Uses SQLite's online backup API rather than raw file copy so committed frames
+    in active ``-wal`` files are always included in the backup snapshot.
+    """
     db_path_str = engine.url.database
     if not db_path_str or db_path_str == ":memory:":
         return None
@@ -56,8 +61,12 @@ def _backup_sqlite_file(engine: AsyncEngine, migration_name: str) -> Path | None
         return None
     stamp = datetime.now(UTC).strftime("%Y%m%dT%H%M%SZ")
     backup_path = db_path.with_name(f"{db_path.name}.pre_{migration_name}_{stamp}.bak")
-    shutil.copy2(db_path, backup_path)
-    logger.info("Created SQLite pre-migration backup at %s", backup_path)
+    with (
+        closing(sqlite3.connect(db_path)) as src_conn,
+        closing(sqlite3.connect(backup_path)) as dst_conn,
+    ):
+        src_conn.backup(dst_conn)
+    logger.info("Created consistent SQLite pre-migration backup at %s", backup_path)
     return backup_path
 
 
