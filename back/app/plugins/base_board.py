@@ -156,9 +156,11 @@ class BaseJobBoard(ABC):
     ) -> SubmissionResult:
         """Execute an application and return a typed outcome instead of raw bool.
 
-        Plugins can override this directly to return confirmed/manual/blocked/
-        failed/unknown with confirmation evidence. Legacy ``apply()`` plugins
-        are adapted conservatively.
+        Plugins that verify a post-submit confirmation signal MUST override this
+        method (or return a typed ``SubmissionResult``) with confirmation evidence.
+        A bare ``True`` from legacy ``apply()`` only proves a submit click happened
+        without post-submit verification, so it is conservatively recorded as
+        ``unknown`` (NEVER ``confirmed``).
         """
         if not self.capabilities.can_apply:
             return SubmissionResult(
@@ -195,9 +197,17 @@ class BaseJobBoard(ABC):
             return raw
         if raw is True:
             return SubmissionResult(
-                outcome="confirmed",
+                outcome="unknown",
                 dispatched=True,
-                evidence={"board": self.source_id, "url": job.url},
+                message=(
+                    f"Board '{self.source_id}' clicked submit without verifiable post-submit "
+                    "confirmation evidence — reconcile before retrying"
+                ),
+                evidence={
+                    "board": self.source_id,
+                    "url": job.url,
+                    "confirmation_verified": False,
+                },
             )
         return SubmissionResult(
             outcome="manual",

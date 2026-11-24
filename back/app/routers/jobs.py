@@ -28,6 +28,7 @@ from app.models.job import (
     serialize_attempt,
     serialize_job,
 )
+from app.routers import profiles as profiles_router
 from app.services.agent_runner import resolve_board_for_source
 from app.services.application_service import (
     ApplicationConflictError,
@@ -248,7 +249,7 @@ async def apply_approved_job(
             attempt_id=req.attempt_id,
         )
         board = resolve_board_for_source(job.source)
-        cv_path = f"data/profiles/{profile_row.name}/cv.pdf"
+        cv_path = str(profiles_router._cv_path(profile_row.name))
         attempt, result, executed = await execute_attempt(
             db,
             job,

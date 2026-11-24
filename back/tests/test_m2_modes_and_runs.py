@@ -1,7 +1,9 @@
 """M2 Gate tests: assisted/automatic modes, durable runs, atomic lock, stop & restart."""
 
+import ast
 import asyncio
 from datetime import UTC, datetime
+from pathlib import Path
 
 import httpx
 import pytest
@@ -9,9 +11,9 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.migrations import reconcile_interrupted_state
-from app.models.db import AgentRun, ApplicationAttempt, CVCache, Profile
+from app.models.db import AgentRun, ApplicationAttempt, CVCache, Job, Profile
 from app.plugins.base_board import BaseJobBoard, JobListing, SubmissionResult
-from app.services import agent_runner, job_scorer
+from app.services import agent_runner, application_service, job_scorer
 from app.services.job_scorer import JobScore
 from app.services.run_policy import RunPolicyOverrides
 from tests.conftest import FakeJobBoard, FakeLLMProvider, create_profile_row
@@ -527,3 +529,414 @@ async def test_m2_active_run_inputs_stay_frozen_when_profile_changes_mid_run(
     run_row = (await db_session.execute(select(AgentRun).order_by(AgentRun.id.desc()))).scalars().first()
     assert run_row is not None
     assert run_row.candidate_snapshot_json["preferences"]["remote_only"] is False
+
+
+async def test_m2_stop_before_claim_and_deadline_after_evaluation_prevent_new_sends(
+    client: httpx.AsyncClient,
+    db_session: AsyncSession,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Stop returning 200 or deadline expiring during evaluation MUST prevent unclaimed sends."""
+    # Part A: Stop arrives AFTER create_automatic_attempt created a ready attempt, BEFORE claim
+    await _seed_ready_profile(db_session, "stop-race-user")
+
+    listing_stop = JobListing(
+        url="https://typed.local/stop-before-claim/1",
+        title="Stop Race Role",
+        company="StopCo",
+        location="Remote",
+        description="Python role.",
+        source="typedfake",
+        remote=True,
+    )
+    board_stop = _TypedOutcomeBoard(
+        [listing_stop],
+        {listing_stop.url: SubmissionResult(outcome="confirmed", dispatched=True)},
+    )
+    fake_llm = FakeLLMProvider(
+        {JobScore: JobScore(score=90, reasons=["Fit"], concerns=[], recommendation="apply")}
+    )
+    monkeypatch.setattr(job_scorer, "get_llm_provider", lambda: fake_llm)
+    monkeypatch.setattr(agent_runner, "_build_plugins", lambda *_args: [board_stop])
+
+    attempt_created = asyncio.Event()
+    allow_claim_proceed = asyncio.Event()
+    real_create_auto = agent_runner.create_automatic_attempt
+
+    async def _pausing_create_auto(*args, **kwargs):
+        attempt = await real_create_auto(*args, **kwargs)
+        attempt_created.set()
+        await allow_claim_proceed.wait()
+        return attempt
+
+    monkeypatch.setattr(agent_runner, "create_automatic_attempt", _pausing_create_auto)
+
+    start_resp = await client.post(
+        "/agent/start",
+        json={"profile_name": "stop-race-user", "mode": "automatic"},
+    )
+    assert start_resp.status_code == 202
+    await asyncio.wait_for(attempt_created.wait(), timeout=5.0)
+
+    stop_resp = await client.post("/agent/stop")
+    assert stop_resp.status_code == 200
+
+    allow_claim_proceed.set()
+    if agent_runner._active_task is not None:
+        await agent_runner._active_task
+
+    assert board_stop.submitted_urls == []
+    jobs = (await client.get("/jobs", params={"profile": "stop-race-user"})).json()
+    attempts = (
+        await client.get(f"/jobs/{jobs[0]['id']}/attempts", params={"profile": "stop-race-user"})
+    ).json()
+    assert attempts[0]["state"] == "cancelled"
+
+    # Part B: Deadline expires WHILE evaluate_job is running -> ZERO sends
+    monkeypatch.setattr(agent_runner, "create_automatic_attempt", real_create_auto)
+    await _seed_ready_profile(db_session, "deadline-user")
+    listing_deadline = JobListing(
+        url="https://typed.local/deadline/1",
+        title="Deadline Role",
+        company="ClockCo",
+        location="Remote",
+        description="Python role.",
+        source="typedfake",
+        remote=True,
+    )
+    board_deadline = _TypedOutcomeBoard(
+        [listing_deadline],
+        {listing_deadline.url: SubmissionResult(outcome="confirmed", dispatched=True)},
+    )
+    monkeypatch.setattr(agent_runner, "_build_plugins", lambda *_args: [board_deadline])
+
+    clock = {"now": 1000.0}
+    monkeypatch.setattr(agent_runner.time, "monotonic", lambda: clock["now"])
+
+    real_eval = agent_runner.evaluate_job
+
+    async def _slow_eval(*args, **kwargs):
+        res = await real_eval(*args, **kwargs)
+        # Advance clock past the 5s max_duration_seconds cap during evaluation
+        clock["now"] += 10.0
+        return res
+
+    monkeypatch.setattr(agent_runner, "evaluate_job", _slow_eval)
+
+    await agent_runner.start_agent(
+        "deadline-user",
+        mode="automatic",
+        overrides=RunPolicyOverrides(max_duration_seconds=5),
+    )
+    assert board_deadline.submitted_urls == []
+
+
+async def test_m2_automatic_cap_counts_unknown_dispatched_outcomes(
+    client: httpx.AsyncClient,
+    db_session: AsyncSession,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """With max_applications=1, an 'unknown' dispatched submission MUST consume the cap."""
+    await _seed_ready_profile(db_session, "cap-unknown-user")
+
+    listings = [
+        JobListing(
+            url="https://typed.local/cap/1",
+            title="Cap Role 1",
+            company="CapCo",
+            location="Remote",
+            description="Python role 1.",
+            source="typedfake",
+            remote=True,
+        ),
+        JobListing(
+            url="https://typed.local/cap/2",
+            title="Cap Role 2",
+            company="CapCo",
+            location="Remote",
+            description="Python role 2.",
+            source="typedfake",
+            remote=True,
+        ),
+    ]
+    board = _TypedOutcomeBoard(
+        listings,
+        {
+            "https://typed.local/cap/1": SubmissionResult(
+                outcome="unknown",
+                dispatched=True,
+                message="Network timeout after click",
+            ),
+            "https://typed.local/cap/2": SubmissionResult(
+                outcome="confirmed",
+                dispatched=True,
+            ),
+        },
+    )
+    fake_llm = FakeLLMProvider(
+        {JobScore: JobScore(score=92, reasons=["Fit"], concerns=[], recommendation="apply")}
+    )
+    monkeypatch.setattr(job_scorer, "get_llm_provider", lambda: fake_llm)
+    monkeypatch.setattr(agent_runner, "_build_plugins", lambda *_args: [board])
+
+    await agent_runner.start_agent(
+        "cap-unknown-user",
+        mode="automatic",
+        overrides=RunPolicyOverrides(max_applications=1),
+    )
+
+    assert board.submitted_urls == ["https://typed.local/cap/1"]
+    runs = (await client.get("/agent/runs", params={"profile": "cap-unknown-user"})).json()
+    assert runs[0]["jobs_applied"] == 0
+
+
+async def test_m2_active_run_freezes_cv_pdf_bytes_when_cv_is_replaced_mid_run(
+    client: httpx.AsyncClient,
+    db_session: AsyncSession,
+    isolated_env: dict,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Replacing cv.pdf mid-run MUST NOT alter the PDF bytes delivered to the board."""
+    profile = await _seed_ready_profile(db_session, "pdf-freeze-user")
+    original_pdf = b"%PDF-1.4\nORIGINAL-CV-VERSION-1\n%%EOF"
+    replaced_pdf = b"%PDF-1.4\nREPLACED-CV-VERSION-2\n%%EOF"
+
+    cv_dir = isolated_env["profiles_dir"] / profile.name
+    cv_dir.mkdir(parents=True, exist_ok=True)
+    live_cv_file = cv_dir / "cv.pdf"
+    live_cv_file.write_bytes(original_pdf)
+
+    entered_search = asyncio.Event()
+    release_search = asyncio.Event()
+    received_pdf_bytes: list[bytes] = []
+    received_cv_paths: list[str] = []
+
+    class _RecordingBoard(BaseJobBoard):
+        @property
+        def source_id(self) -> str:
+            return "recfake"
+
+        async def search(self, keywords, locations, remote_only):
+            entered_search.set()
+            await release_search.wait()
+            return [
+                JobListing(
+                    url="https://recfake.local/job/1",
+                    title="Python Engineer",
+                    company="PdfCo",
+                    location="Remote",
+                    description="Python API role.",
+                    source="recfake",
+                    remote=True,
+                )
+            ]
+
+        async def apply(self, job, cv_path, profile_data) -> bool:
+            raise AssertionError("submit_application should be called")
+
+        async def submit_application(self, job, cv_path, profile_data, *, answers=None):
+            received_cv_paths.append(cv_path)
+            received_pdf_bytes.append(Path(cv_path).read_bytes())
+            return SubmissionResult(
+                outcome="confirmed",
+                dispatched=True,
+                evidence={"confirmation_verified": True},
+            )
+
+        async def is_available(self) -> bool:
+            return True
+
+    fake_llm = FakeLLMProvider(
+        {JobScore: JobScore(score=88, reasons=["Fit"], concerns=[], recommendation="apply")}
+    )
+    monkeypatch.setattr(job_scorer, "get_llm_provider", lambda: fake_llm)
+    monkeypatch.setattr(agent_runner, "_build_plugins", lambda *_args: [_RecordingBoard()])
+
+    start_resp = await client.post(
+        "/agent/start",
+        json={"profile_name": "pdf-freeze-user", "mode": "automatic"},
+    )
+    assert start_resp.status_code == 202
+    await asyncio.wait_for(entered_search.wait(), timeout=5.0)
+
+    # Replace CV mid-run through the real upload endpoint
+    upload_resp = await client.post(
+        "/profiles/pdf-freeze-user/cv",
+        files={"file": ("cv_v2.pdf", replaced_pdf, "application/pdf")},
+    )
+    assert upload_resp.status_code == 201
+    assert live_cv_file.read_bytes() == replaced_pdf
+
+    release_search.set()
+    if agent_runner._active_task is not None:
+        await agent_runner._active_task
+
+    assert received_pdf_bytes == [original_pdf]
+    assert len(received_cv_paths) == 1
+    # Temporary run snapshot file is cleaned up after the run finishes
+    assert not Path(received_cv_paths[0]).exists()
+
+
+async def test_m2_assisted_endpoints_reject_automatic_attempts(
+    client: httpx.AsyncClient,
+    db_session: AsyncSession,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """POST /jobs/{id}/apply and /approve MUST reject automatic attempts (409) with zero sends."""
+    profile = await _seed_ready_profile(db_session, "mode-guard-user")
+    job_resp = await client.post(
+        "/jobs",
+        json={
+            "profile_name": "mode-guard-user",
+            "url": "https://typed.local/guard/1",
+            "title": "Mode Guard Role",
+            "company": "GuardCo",
+            "description": "Python backend.",
+            "source": "typedfake",
+        },
+    )
+    assert job_resp.status_code == 201
+    job_id = job_resp.json()["id"]
+
+    # Insert an unapproved automatic attempt in 'ready' state
+    auto_attempt = ApplicationAttempt(
+        job_id=job_id,
+        profile_id=profile.id,
+        mode="automatic",
+        state="ready",
+        answers_json={},
+    )
+    db_session.add(auto_attempt)
+    await db_session.commit()
+    await db_session.refresh(auto_attempt)
+
+    board = _TypedOutcomeBoard(
+        [],
+        {"https://typed.local/guard/1": SubmissionResult(outcome="confirmed", dispatched=True)},
+    )
+    monkeypatch.setattr("app.routers.jobs.resolve_board_for_source", lambda _s: board)
+
+    apply_resp = await client.post(
+        f"/jobs/{job_id}/apply",
+        params={"profile": "mode-guard-user"},
+        json={"attempt_id": auto_attempt.id},
+    )
+    assert apply_resp.status_code == 409
+    assert "automatic" in apply_resp.json()["detail"].lower()
+    assert board.submitted_urls == []
+
+    approve_resp = await client.post(
+        f"/jobs/{job_id}/approve",
+        params={"profile": "mode-guard-user"},
+        json={"attempt_id": auto_attempt.id},
+    )
+    assert approve_resp.status_code == 409
+    assert "automatic" in approve_resp.json()["detail"].lower()
+
+    # Defense-in-depth: execute_attempt(..., enforce_approval_freshness=True) also rejects automatic
+    job_row = (await db_session.execute(select(Job).where(Job.id == job_id))).scalar_one()
+    with pytest.raises(application_service.ApplicationConflictError, match="automatic"):
+        await application_service.execute_attempt(
+            db_session,
+            job_row,
+            profile,
+            auto_attempt,
+            board=board,
+            cv_path="cv.pdf",
+            profile_data={},
+            enforce_approval_freshness=True,
+        )
+    assert board.submitted_urls == []
+
+
+async def test_m2_legacy_click_true_without_confirmation_evidence_is_unknown_never_confirmed(
+    client: httpx.AsyncClient,
+    db_session: AsyncSession,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """BaseJobBoard.apply()->True (used by Indeed & Computrabajo) MUST map to unknown, NEVER confirmed."""
+    await _seed_ready_profile(db_session, "truthful-board-user")
+    listing = JobListing(
+        url="https://co.indeed.com/viewjob?jk=unverified-1",
+        title="Backend Dev",
+        company="ClickOnlyCo",
+        location="Remote",
+        description="Python role.",
+        source="indeed",
+        remote=True,
+    )
+
+    class _ClickOnlyLegacyBoard(BaseJobBoard):
+        @property
+        def source_id(self) -> str:
+            return "indeed"
+
+        async def search(self, keywords, locations, remote_only):
+            return [listing]
+
+        async def apply(self, job, cv_path, profile_data) -> bool:
+            return True
+
+        async def is_available(self) -> bool:
+            return True
+
+    legacy_board = _ClickOnlyLegacyBoard()
+    res = await legacy_board.submit_application(listing, "cv.pdf", {})
+    assert res.outcome == "unknown"
+    assert res.dispatched is True
+    assert res.evidence.get("confirmation_verified") is False
+
+    # Verify IndeedBoard and ComputrabajoBoard both rely on BaseJobBoard.submit_application
+    # (neither overrides submit_application to claim unverified confirmation)
+    plugins_dir = Path(__file__).resolve().parents[1] / "app" / "plugins"
+    for filename, class_name in (
+        ("indeed.py", "IndeedBoard"),
+        ("computrabajo.py", "ComputrabajoBoard"),
+    ):
+        tree = ast.parse((plugins_dir / filename).read_text(encoding="utf-8"))
+        board_cls = next(
+            node for node in tree.body if isinstance(node, ast.ClassDef) and node.name == class_name
+        )
+        method_names = {
+            node.name
+            for node in board_cls.body
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
+        }
+        assert "submit_application" not in method_names
+
+    # Verify through POST /jobs/{id}/apply: job is NOT marked 'applied', attempt persists 'unknown'
+    job_resp = await client.post(
+        "/jobs",
+        json={
+            "profile_name": "truthful-board-user",
+            "url": listing.url,
+            "title": listing.title,
+            "company": listing.company,
+            "description": listing.description,
+            "source": "indeed",
+        },
+    )
+    assert job_resp.status_code == 201
+    job_id = job_resp.json()["id"]
+
+    approve_resp = await client.post(
+        f"/jobs/{job_id}/approve",
+        params={"profile": "truthful-board-user"},
+    )
+    assert approve_resp.status_code == 200
+
+    monkeypatch.setattr(
+        "app.routers.jobs.resolve_board_for_source",
+        lambda _s: legacy_board,
+    )
+    apply_resp = await client.post(
+        f"/jobs/{job_id}/apply",
+        params={"profile": "truthful-board-user"},
+        json={"attempt_id": approve_resp.json()["id"]},
+    )
+    assert apply_resp.status_code == 200
+    body = apply_resp.json()
+    assert body["outcome"] == "unknown"
+    assert body["attempt"]["state"] == "unknown"
+    assert body["job"]["status"] != "applied"
+    assert body["job"]["application_provenance"] is None

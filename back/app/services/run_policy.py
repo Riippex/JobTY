@@ -13,11 +13,13 @@ import copy
 import hashlib
 import json
 import os
+from pathlib import Path
 from typing import Any, Literal
 
 from pydantic import BaseModel, Field
 
 from app.models.db import CVCache, Profile
+from app.routers import profiles as profiles_router
 from app.services import config_store
 
 RunMode = Literal["assisted", "automatic"]
@@ -154,3 +156,37 @@ def capture_candidate_snapshot(
         "preferences": prefs,
         "parsed_cv": parsed_cv,
     }
+
+
+def freeze_cv_pdf_snapshot(profile_name: str, run_id: int) -> tuple[str | None, str | None]:
+    """Copy the profile's current CV PDF to a run-scoped immutable snapshot file.
+
+    Returns ``(snapshot_path_str, sha256_hex)`` when a CV PDF exists at run
+    reservation time, or ``(None, None)`` otherwise. Replacing ``cv.pdf``
+    mid-run cannot alter the bytes sent by an already-active run.
+    """
+    live_cv = profiles_router._cv_path(profile_name)
+    if not live_cv.is_file():
+        return None, None
+    raw_bytes = live_cv.read_bytes()
+    pdf_sha256 = hashlib.sha256(raw_bytes).hexdigest()
+    snapshot_dir = live_cv.parent / ".run_snapshots"
+    snapshot_dir.mkdir(parents=True, exist_ok=True)
+    snapshot_path = snapshot_dir / f"run_{run_id}_cv.pdf"
+    snapshot_path.write_bytes(raw_bytes)
+    return str(snapshot_path), pdf_sha256
+
+
+def cleanup_cv_pdf_snapshot(snapshot: dict[str, Any]) -> None:
+    """Remove a run-scoped temporary CV snapshot file after the run ends."""
+    raw_path = snapshot.get("cv_snapshot_path")
+    if not raw_path:
+        return
+    snap_path = Path(str(raw_path))
+    try:
+        snap_path.unlink(missing_ok=True)
+        parent = snap_path.parent
+        if parent.name == ".run_snapshots" and parent.exists() and not any(parent.iterdir()):
+            parent.rmdir()
+    except OSError:
+        pass

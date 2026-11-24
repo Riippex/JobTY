@@ -21,7 +21,7 @@ from app.migrations import run_migrations
 from app.models.db import Base, Job, Profile
 from app.plugins import greenhouse as greenhouse_plugin
 from app.plugins import remotive as remotive_plugin
-from app.plugins.base_board import BaseJobBoard, JobListing
+from app.plugins.base_board import BaseJobBoard, JobListing, SubmissionResult
 from app.routers import profiles as profiles_router
 from app.services import agent_runner, config_store, cv_parser, discovery_service, llm_provider
 from app.services.url_normalizer import normalize_job_url
@@ -70,10 +70,12 @@ class FakeJobBoard(BaseJobBoard):
         *,
         apply_result: bool = True,
         on_apply=None,
+        verified_confirmation: bool = True,
     ) -> None:
         self._listings = listings
         self._apply_result = apply_result
         self._on_apply = on_apply
+        self._verified_confirmation = verified_confirmation
         self.applied_urls: list[str] = []
 
     async def search(
@@ -89,6 +91,37 @@ class FakeJobBoard(BaseJobBoard):
             await self._on_apply(job)
         self.applied_urls.append(job.url)
         return self._apply_result
+
+    async def submit_application(
+        self,
+        job: JobListing,
+        cv_path: str,
+        profile_data: dict,
+        *,
+        answers: dict | None = None,
+    ) -> SubmissionResult:
+        if not self._verified_confirmation:
+            return await super().submit_application(
+                job, cv_path, profile_data, answers=answers
+            )
+        ok = await self.apply(job, cv_path, profile_data)
+        if ok:
+            return SubmissionResult(
+                outcome="confirmed",
+                dispatched=True,
+                message="Fake board verified confirmation receipt",
+                evidence={
+                    "board": self.source_id,
+                    "url": job.url,
+                    "confirmation_verified": True,
+                },
+            )
+        return SubmissionResult(
+            outcome="manual",
+            dispatched=False,
+            message="Application form is not supported for automated submission",
+            evidence={"board": self.source_id, "url": job.url},
+        )
 
     async def is_available(self) -> bool:
         return True

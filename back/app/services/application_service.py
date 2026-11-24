@@ -7,8 +7,10 @@ and typed submission outcomes (confirmed/manual/blocked/failed/unknown).
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import json
+from collections.abc import Awaitable, Callable
 from datetime import UTC, datetime
 from typing import Any, Literal
 
@@ -201,6 +203,10 @@ async def approve_assisted_attempt(
             raise ApplicationConflictError(
                 f"Attempt {attempt_id} not found for job {job.id}."
             )
+        if attempt.mode != "assisted":
+            raise ApplicationConflictError(
+                f"Attempt {attempt_id} has mode '{attempt.mode}' and cannot be approved as an assisted attempt."
+            )
         if attempt.state not in ("awaiting_approval", "ready", "failed_before_submit"):
             raise ApplicationConflictError(
                 f"Attempt {attempt_id} in state '{attempt.state}' cannot be approved."
@@ -295,6 +301,10 @@ async def get_executable_assisted_attempt(
         attempt = res.scalar_one_or_none()
         if attempt is None:
             raise ApplicationConflictError(f"Attempt {attempt_id} not found for job {job.id}.")
+        if attempt.mode != "assisted":
+            raise ApplicationConflictError(
+                f"Attempt {attempt_id} has mode '{attempt.mode}' and cannot be executed via the assisted apply endpoint."
+            )
         return attempt
 
     res = await db.execute(
@@ -325,15 +335,25 @@ async def execute_attempt(
     cv_path: str,
     profile_data: dict[str, Any],
     enforce_approval_freshness: bool = True,
+    claim_lock: asyncio.Lock | None = None,
+    can_claim: Callable[[], str | None] | None = None,
+    on_claimed: Callable[[ApplicationAttempt], Awaitable[None]] | None = None,
 ) -> tuple[ApplicationAttempt, SubmissionResult, bool]:
     """Claim *attempt* atomically and execute it through *board*.
 
     Shared by BOTH assisted and automatic modes.
+    Optional ``claim_lock`` + ``can_claim`` serialize claiming against runner
+    stop/deadline/cap transitions so no unclaimed attempt can slip through
+    after Stop returns 200 or after the run deadline.
     Returns ``(attempt, submission_result, executed)`` where ``executed=False``
     indicates an idempotent return for an already-confirmed attempt.
     """
     # Idempotent return if this exact attempt already confirmed
     if attempt.state == "confirmed":
+        if enforce_approval_freshness and attempt.mode != "assisted":
+            raise ApplicationConflictError(
+                f"Attempt {attempt.id} has mode '{attempt.mode}' and cannot be executed via the assisted apply endpoint."
+            )
         return (
             attempt,
             SubmissionResult(
@@ -370,7 +390,11 @@ async def execute_attempt(
             f"Vacancy already has an active/confirmed attempt (state={blocking.state})."
         )
 
-    if attempt.mode == "assisted" and enforce_approval_freshness:
+    if enforce_approval_freshness:
+        if attempt.mode != "assisted":
+            raise ApplicationConflictError(
+                f"Attempt {attempt.id} has mode '{attempt.mode}' and requires an approved assisted attempt."
+            )
         if (
             attempt.state != "ready"
             or attempt.approved_at is None
@@ -402,46 +426,70 @@ async def execute_attempt(
             await db.refresh(attempt)
             raise ApplicationConflictError(attempt.diagnostic)
 
-    # Atomic conditional transition: ready -> submitting
-    claim_time = datetime.now(UTC)
-    try:
-        claim_res = await db.execute(
-            update(ApplicationAttempt)
-            .where(
-                ApplicationAttempt.id == attempt.id,
-                ApplicationAttempt.state == "ready",
-            )
-            .values(
-                state="submitting",
-                submitted_at=claim_time,
-                updated_at=claim_time,
-            )
-        )
-        if (claim_res.rowcount or 0) != 1:
-            await db.rollback()
-            await db.refresh(attempt)
-            if attempt.state == "confirmed":
-                return (
-                    attempt,
-                    SubmissionResult(
-                        outcome="confirmed",
-                        dispatched=True,
-                        message=attempt.diagnostic or "Application already confirmed",
-                        evidence=dict(attempt.evidence_json or {}),
-                    ),
-                    False,
+    # Atomic conditional transition: ready -> submitting (serialized with claim_lock when provided)
+    async def _do_claim() -> tuple[ApplicationAttempt, SubmissionResult, bool] | None:
+        claim_time = datetime.now(UTC)
+        if can_claim is not None:
+            block_reason = can_claim()
+            if block_reason is not None:
+                attempt.state = "cancelled"
+                attempt.diagnostic = block_reason
+                attempt.completed_at = claim_time
+                attempt.updated_at = claim_time
+                await db.commit()
+                await db.refresh(attempt)
+                raise ApplicationConflictError(block_reason)
+
+        try:
+            claim_res = await db.execute(
+                update(ApplicationAttempt)
+                .where(
+                    ApplicationAttempt.id == attempt.id,
+                    ApplicationAttempt.state == "ready",
                 )
-            raise ApplicationConflictError(
-                f"Attempt {attempt.id} could not be claimed (current state: '{attempt.state}')."
+                .values(
+                    state="submitting",
+                    submitted_at=claim_time,
+                    updated_at=claim_time,
+                )
             )
-        await db.commit()
-    except IntegrityError as exc:
-        await db.rollback()
-        raise ApplicationConflictError(
-            "Another submission is already in progress for this vacancy."
-        ) from exc
+            if (claim_res.rowcount or 0) != 1:
+                await db.rollback()
+                await db.refresh(attempt)
+                if attempt.state == "confirmed":
+                    return (
+                        attempt,
+                        SubmissionResult(
+                            outcome="confirmed",
+                            dispatched=True,
+                            message=attempt.diagnostic or "Application already confirmed",
+                            evidence=dict(attempt.evidence_json or {}),
+                        ),
+                        False,
+                    )
+                raise ApplicationConflictError(
+                    f"Attempt {attempt.id} could not be claimed (current state: '{attempt.state}')."
+                )
+            await db.commit()
+        except IntegrityError as exc:
+            await db.rollback()
+            raise ApplicationConflictError(
+                "Another submission is already in progress for this vacancy."
+            ) from exc
+        return None
+
+    if claim_lock is not None:
+        async with claim_lock:
+            early_return = await _do_claim()
+    else:
+        early_return = await _do_claim()
+
+    if early_return is not None:
+        return early_return
 
     await db.refresh(attempt)
+    if on_claimed is not None:
+        await on_claimed(attempt)
 
     # Build listing payload for board executor
     listing = JobListing(

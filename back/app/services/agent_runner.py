@@ -30,8 +30,9 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.database import AsyncSessionLocal
-from app.models.db import AgentRun, CVCache, Profile
+from app.models.db import AgentRun, ApplicationAttempt, CVCache, Profile
 from app.plugins.base_board import BaseJobBoard, CaptchaDetectedError, JobListing
+from app.routers import profiles as profiles_router
 from app.services import config_store
 from app.services.application_service import (
     ApplicationConflictError,
@@ -47,6 +48,8 @@ from app.services.run_policy import (
     RunPolicyOverrides,
     RunStatus,
     capture_candidate_snapshot,
+    cleanup_cv_pdf_snapshot,
+    freeze_cv_pdf_snapshot,
     resolve_effective_policy,
 )
 
@@ -330,6 +333,15 @@ async def reserve_and_start_run(
         await db.commit()
         await db.refresh(run_row)
 
+        # Freeze the CV PDF bytes at run reservation time so mid-run uploads cannot alter active-run sends
+        cv_snapshot_path, cv_pdf_sha256 = freeze_cv_pdf_snapshot(profile.name, run_row.id)
+        if cv_snapshot_path is not None:
+            snapshot["cv_snapshot_path"] = cv_snapshot_path
+            snapshot["cv_pdf_sha256"] = cv_pdf_sha256
+            run_row.candidate_snapshot_json = dict(snapshot)
+            await db.commit()
+            await db.refresh(run_row)
+
         # Reserve state atomically BEFORE yielding control to the background task
         _state.update(
             {
@@ -484,6 +496,7 @@ async def _execute_reserved_run(
             )
         )
     finally:
+        cleanup_cv_pdf_snapshot(snapshot)
         async with _run_lock:
             _state["status"] = final_status
             _state["current_job"] = None
@@ -549,7 +562,8 @@ async def _run_loop(
     keywords: list[str] = [str(k) for k in frozen_prefs.get("keywords", []) if k]
     locations: list[str] = [str(loc) for loc in frozen_prefs.get("locations", []) if loc]
     remote_only: bool = bool(frozen_prefs.get("remote_only", False))
-    cv_path = f"data/profiles/{profile_name}/cv.pdf"
+    cv_path = str(snapshot.get("cv_snapshot_path") or profiles_router._cv_path(profile_name))
+    budget: dict[str, int] = {"dispatched_submissions": 0}
 
     plugins = _build_plugins_for_run(policy.sources)
     if not plugins:
@@ -572,7 +586,7 @@ async def _run_loop(
             logger.info("Run duration cap (%ds) reached — stopping", policy.max_duration_seconds)
             return "stopped"
 
-        if policy.mode == "automatic" and _state["jobs_applied"] >= policy.max_applications:
+        if policy.mode == "automatic" and budget["dispatched_submissions"] >= policy.max_applications:
             logger.info("max_applications (%d) reached — stopping", policy.max_applications)
             break
 
@@ -623,7 +637,7 @@ async def _run_loop(
                 logger.info("Run duration cap reached mid-board — stopping")
                 return "stopped"
 
-            if policy.mode == "automatic" and _state["jobs_applied"] >= policy.max_applications:
+            if policy.mode == "automatic" and budget["dispatched_submissions"] >= policy.max_applications:
                 break
 
             if _state["jobs_evaluated"] >= policy.max_evaluations:
@@ -639,6 +653,8 @@ async def _run_loop(
                 frozen_prefs=frozen_prefs,
                 frozen_parsed_cv=frozen_parsed_cv,
                 frozen_cv_hash=frozen_cv_hash,
+                monotonic_start=monotonic_start,
+                budget=budget,
                 db=db,
             )
             await _sync_run_row(db, run_id)
@@ -657,6 +673,8 @@ async def _process_job(
     frozen_prefs: dict[str, Any],
     frozen_parsed_cv: dict[str, Any],
     frozen_cv_hash: str | None,
+    monotonic_start: float,
+    budget: dict[str, int],
     db: AsyncSession,
 ) -> None:
     """Persist discovery, evaluate using frozen inputs, and route by mode."""
@@ -812,8 +830,17 @@ async def _process_job(
         )
         return
 
-    # Automatic mode: check stop & submission cap right before claiming/sending
-    if _state["status"] == "stopping" or _state["jobs_applied"] >= policy.max_applications:
+    # Automatic mode: check stop, deadline & dispatched cap before creating/claiming
+    def _automatic_claim_guard() -> str | None:
+        if _state["status"] == "stopping":
+            return "Run is stopping — new submission prevented before claim"
+        if _deadline_exceeded(monotonic_start, policy.max_duration_seconds):
+            return "Run duration cap reached — new submission prevented before claim"
+        if budget["dispatched_submissions"] >= policy.max_applications:
+            return "Submission cap reached — new submission prevented before claim"
+        return None
+
+    if _automatic_claim_guard() is not None:
         return
 
     active_board = board if board is not None else resolve_board_for_source(job.source or evaluated.source)
@@ -836,19 +863,20 @@ async def _process_job(
         )
         return
 
-    await _broadcast(
-        _build_event(
-            "applying",
-            {
-                "title": job.title,
-                "company": job.company,
-                "url": job.url,
-                "attempt_id": attempt.id,
-            },
-            profile=profile_name,
-            run_id=run_id,
+    async def _emit_applying(claimed_attempt: ApplicationAttempt) -> None:
+        await _broadcast(
+            _build_event(
+                "applying",
+                {
+                    "title": job.title,
+                    "company": job.company,
+                    "url": job.url,
+                    "attempt_id": claimed_attempt.id,
+                },
+                profile=profile_name,
+                run_id=run_id,
+            )
         )
-    )
 
     try:
         attempt, submission_result, _ = await execute_attempt(
@@ -860,6 +888,9 @@ async def _process_job(
             cv_path=cv_path,
             profile_data=frozen_prefs,
             enforce_approval_freshness=False,
+            claim_lock=_run_lock,
+            can_claim=_automatic_claim_guard,
+            on_claimed=_emit_applying,
         )
     except ApplicationConflictError as exc:
         _state["jobs_skipped"] += 1
@@ -878,6 +909,10 @@ async def _process_job(
             )
         )
         return
+
+    # Count BOTH confirmed and uncertain ('unknown') dispatched attempts against max_applications
+    if submission_result.outcome in ("confirmed", "unknown") or submission_result.dispatched:
+        budget["dispatched_submissions"] += 1
 
     if submission_result.outcome == "confirmed":
         _state["jobs_applied"] += 1
