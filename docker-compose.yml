@@ -4,8 +4,8 @@ services:
       context: ./back
       dockerfile: Dockerfile
     ports:
-      - "${BACKEND_PORT:-8000}:8000"
-      - "6080:6080"
+      - "127.0.0.1:${BACKEND_PORT:-8000}:8000"
+      - "127.0.0.1:6080:6080"
     volumes:
       - ./back:/app
       - jobty_data:/app/data
@@ -37,7 +37,7 @@ services:
       context: ./front
       dockerfile: Dockerfile
     ports:
-      - "3000:3000"
+      - "127.0.0.1:3000:3000"
     environment:
       - NEXT_PUBLIC_API_URL=${NEXT_PUBLIC_API_URL:-http://localhost:8000}
       - NEXT_PUBLIC_WS_URL=${NEXT_PUBLIC_WS_URL:-ws://localhost:8000/ws}

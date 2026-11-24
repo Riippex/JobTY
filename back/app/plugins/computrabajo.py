@@ -287,26 +287,56 @@ class ComputrabajoBoard(BaseJobBoard):
                 target_urls = parsed_search.urls[:limit]
                 listings: list[JobListing] = []
                 detail_errors: list[str] = []
+                detail_failure_kinds: list[str] = []
+                retry_after_seconds: int | None = None
 
                 for job_url in target_urls:
                     try:
                         d_resp = await client.get(job_url)
+                        if d_resp.status_code == 429:
+                            detail_failure_kinds.append("rate_limited")
+                            detail_errors.append(f"{job_url}: HTTP 429 rate limited")
+                            ra = d_resp.headers.get("Retry-After")
+                            if ra and ra.isdigit():
+                                retry_after_seconds = int(ra)
+                            continue
+                        if d_resp.status_code in (401, 403):
+                            detail_failure_kinds.append("blocked")
+                            detail_errors.append(f"{job_url}: HTTP {d_resp.status_code} blocked")
+                            continue
                         if d_resp.status_code >= 400:
+                            detail_failure_kinds.append("network_error")
                             detail_errors.append(f"{job_url}: HTTP {d_resp.status_code}")
                             continue
                         if detect_captcha(d_resp.text):
+                            detail_failure_kinds.append("blocked")
                             detail_errors.append(f"{job_url}: CAPTCHA detected")
                             break
+                        if detect_session_state(d_resp.text, str(d_resp.url)) == "expired":
+                            detail_failure_kinds.append("auth_required")
+                            detail_errors.append(f"{job_url}: login wall / session expired")
+                            continue
                         listing = parse_detail_html(d_resp.text, str(d_resp.url))
                         if listing is not None:
                             listings.append(listing)
                         else:
+                            detail_failure_kinds.append("selector_changed")
                             detail_errors.append(f"{job_url}: could not extract job details")
                     except httpx.HTTPError as exc:
+                        detail_failure_kinds.append("network_error")
                         detail_errors.append(f"{job_url}: {exc}")
 
                 if not listings and detail_errors:
-                    status = "blocked" if any("CAPTCHA" in e for e in detail_errors) else "selector_changed"
+                    if "rate_limited" in detail_failure_kinds:
+                        status = "rate_limited"
+                    elif "blocked" in detail_failure_kinds:
+                        status = "blocked"
+                    elif "auth_required" in detail_failure_kinds:
+                        status = "auth_required"
+                    elif "network_error" in detail_failure_kinds:
+                        status = "network_error"
+                    else:
+                        status = "selector_changed"
                     return DiscoveryResult(
                         source=self.source_id,
                         status=status,  # type: ignore[arg-type]
@@ -315,6 +345,7 @@ class ComputrabajoBoard(BaseJobBoard):
                         matched_count=0,
                         queries_run=[search_url],
                         message="; ".join(detail_errors[:3]),
+                        retry_after_seconds=retry_after_seconds,
                     )
 
                 final_status = "partial" if detail_errors else ("ok" if listings else "empty")
@@ -453,11 +484,30 @@ class ComputrabajoBoard(BaseJobBoard):
                         message=classification.message,
                         evidence={"board": self.source_id, **classification.evidence},
                     )
+                if classification.kind == "already_applied":
+                    # Because detail_html was NOT already applied BEFORE clicking Aplicar,
+                    # a visible confirmation appearing right after the Apply click is a
+                    # verified one-click submission!
+                    dispatched = True
+                    sig = classification.evidence.get("confirmation_signal")
+                    sm.mark_authenticated(message="Verified active session on one-click confirmed submission")
+                    return SubmissionResult(
+                        outcome="confirmed",
+                        dispatched=True,
+                        message=f"Computrabajo one-click application confirmed ({sig})",
+                        evidence={
+                            "board": self.source_id,
+                            "url": job.url,
+                            "final_url": page.url,
+                            "confirmation_verified": True,
+                            "confirmation_signal": sig,
+                            "one_click": True,
+                        },
+                    )
                 if classification.kind in (
                     "manual_external_ats",
                     "manual_unsupported_questions",
                     "manual_no_form",
-                    "already_applied",
                 ):
                     return SubmissionResult(
                         outcome="manual",
@@ -470,18 +520,43 @@ class ComputrabajoBoard(BaseJobBoard):
                         },
                     )
 
-                # Supported on-site quick-apply form: attach frozen CV PDF + fill known fields
+                # Supported on-site quick-apply form: attach frozen CV PDF + fill EVERY resolved field
                 cv_input = page.locator("input[type='file']").first
                 if await cv_input.count() > 0 and cv_path and Path(cv_path).is_file():
                     await cv_input.set_input_files(cv_path)
                     await self._maybe_pause(0.4, 0.9)
 
-                phone = str((answers or {}).get("phone") or profile_data.get("phone") or "").strip()
-                if phone:
-                    phone_input = page.locator("input[type='tel'], input[name*='phone'], input[name*='telefono']").first
-                    if await phone_input.count() > 0:
-                        await phone_input.fill(phone)
-                        await self._maybe_pause(0.2, 0.5)
+                for fld in classification.fields_to_fill:
+                    selectors: list[str] = []
+                    if fld.name:
+                        escaped_name = fld.name.replace("'", "\\'")
+                        selectors.append(f"{fld.tag}[name='{escaped_name}']")
+                    if fld.field_id:
+                        escaped_id = fld.field_id.replace("'", "\\'")
+                        selectors.append(f"#{escaped_id}")
+                    if not selectors and fld.field_type == "tel":
+                        selectors.append("input[type='tel']")
+                    if not selectors:
+                        return SubmissionResult(
+                            outcome="manual",
+                            dispatched=False,
+                            message=f"Could not build stable selector for approved field '{fld.label}'",
+                            evidence={"board": self.source_id, "url": page.url, "field": fld.label},
+                        )
+
+                    loc = page.locator(", ".join(selectors)).first
+                    if await loc.count() == 0:
+                        return SubmissionResult(
+                            outcome="manual",
+                            dispatched=False,
+                            message=f"Approved field '{fld.label}' was not found on the form — complete manually",
+                            evidence={"board": self.source_id, "url": page.url, "field": fld.label},
+                        )
+                    if fld.tag == "select":
+                        await loc.select_option(fld.value)
+                    else:
+                        await loc.fill(fld.value)
+                    await self._maybe_pause(0.2, 0.4)
 
                 submit = page.locator("button[type='submit'], input[type='submit']").first
                 if await submit.count() == 0:

@@ -5,6 +5,9 @@ profile-isolated sessions, and observable headed-login handoff.
 from __future__ import annotations
 
 import asyncio
+import os
+import re
+import time
 from contextlib import asynccontextmanager
 from datetime import UTC, datetime
 from pathlib import Path
@@ -21,6 +24,7 @@ from app.plugins.computrabajo_parser import (
     build_search_url,
     parse_detail_html,
     resolve_computrabajo_base_url,
+    verify_submission_confirmation,
 )
 from app.services import agent_runner, job_scorer, login_manager
 from app.services.job_scorer import JobScore
@@ -56,10 +60,19 @@ class _FakeLocator:
             return 1 if ("btn_apply" in html or "btn-apply" in html) else 0
         if "input[type='file']" in sel:
             return 1 if 'type="file"' in html else 0
-        if "input[type='tel']" in sel:
-            return 1 if 'type="tel"' in html else 0
         if "button[type='submit']" in sel:
             return 1 if ('type="submit"' in html or "<button" in html) else 0
+        # Check [name='...'] or #id selectors
+        for m in re.finditer(r"name=['\"]([^'\"]+)['\"]", sel):
+            target = m.group(1)
+            if f'name="{target}"' in html or f"name='{target}'" in html:
+                return 1
+        for m in re.finditer(r"#([a-z0-9_-]+)", sel):
+            target = m.group(1)
+            if f'id="{target}"' in html or f"id='{target}'" in html:
+                return 1
+        if "input[type='tel']" in sel:
+            return 1 if 'type="tel"' in html else 0
         return 0
 
     async def click(self) -> None:
@@ -79,6 +92,9 @@ class _FakeLocator:
 
     async def fill(self, value: str) -> None:
         self._page.filled_values.append((self._selector, value))
+
+    async def select_option(self, value: str) -> None:
+        self._page.selected_options.append((self._selector, value))
 
 
 class _FakeContext:
@@ -109,6 +125,7 @@ class _FakePage:
         self.clicks: list[str] = []
         self.uploaded_files: list[str] = []
         self.filled_values: list[tuple[str, str]] = []
+        self.selected_options: list[tuple[str, str]] = []
         self.visited_urls: list[str] = []
 
     async def goto(self, url: str, wait_until: str = "domcontentloaded") -> None:
@@ -638,3 +655,266 @@ async def test_m3_profile_isolated_sessions_live_auth_verification_and_novnc_log
     assert logout_resp.status_code == 200
     assert logout_resp.json()["connected"] is False
     assert SessionManager("computrabajo", profile_name="alice").has_storage_state() is True
+
+
+# ---------------------------------------------------------------------------
+# 4. Regression tests for M3 review findings (5/5)
+# ---------------------------------------------------------------------------
+
+
+async def test_m3_hidden_confirmation_template_is_unknown_and_one_click_apply_is_confirmed(
+    isolated_env: dict,
+) -> None:
+    """Invisible confirmation templates/scripts MUST NOT confirm; genuine one-click confirmation MUST confirm."""
+    hidden_html = """<!DOCTYPE html>
+    <html><body>
+      <template>
+        <section data-testid="apply-confirmation">
+          <h1>¡Tu postulación ha sido enviada!</h1>
+          <span class="tag postulated" applied-offer-tag>Postulado</span>
+        </section>
+      </template>
+      <div hidden data-testid="apply-confirmation">Te has postulado</div>
+      <div class="hide">Aplicación enviada</div>
+      <div style="display: none">¡Tu postulación ha sido enviada!</div>
+      <script>window.__CONF_MSG = "Postulación enviada";</script>
+      <main><p>Procesando solicitud...</p></main>
+    </body></html>
+    """
+    verified, sig = verify_submission_confirmation(
+        hidden_html, "https://co.computrabajo.com/ofertas-de-trabajo/aplicar/OFFER001"
+    )
+    assert verified is False
+    assert sig is None
+
+    detail_url = "https://co.computrabajo.com/ofertas-de-trabajo/oferta-OFFER001"
+    form_url = "https://co.computrabajo.com/ofertas-de-trabajo/aplicar/OFFER001"
+    confirm_url = "https://co.computrabajo.com/ofertas-de-trabajo/postulacion-confirmada/OFFER001"
+    listing = JobListing(
+        url=detail_url,
+        title="Backend",
+        company="Acme",
+        location="Bogotá",
+        description="Python",
+        source="computrabajo",
+    )
+
+    # 1a. Hidden template after submit click -> MUST be 'unknown', NEVER 'confirmed'
+    hidden_page = _FakePage(
+        routes={detail_url: (detail_url, _fixture("detail_ok.html"))},
+        on_apply_click=(form_url, _fixture("form_supported.html")),
+        on_submit_click=(form_url, hidden_html),
+    )
+    hidden_board = ComputrabajoBoard(
+        profile_name="hidden-check",
+        page_factory=_make_page_factory(hidden_page),
+        skip_delays=True,
+    )
+    hidden_res = await hidden_board.submit_application(listing, "", {})
+    assert hidden_res.outcome == "unknown"
+    assert hidden_res.dispatched is True
+    assert hidden_res.evidence["confirmation_verified"] is False
+
+    # 1b. One-click apply: confirmation appears right after clicking Aplicar -> MUST be 'confirmed' + dispatched=True
+    one_click_page = _FakePage(
+        routes={detail_url: (detail_url, _fixture("detail_ok.html"))},
+        on_apply_click=(confirm_url, _fixture("confirmation_ok.html")),
+    )
+    one_click_board = ComputrabajoBoard(
+        profile_name="oneclick-check",
+        page_factory=_make_page_factory(one_click_page),
+        skip_delays=True,
+    )
+    oc_res = await one_click_board.submit_application(listing, "", {})
+    assert oc_res.outcome == "confirmed"
+    assert oc_res.dispatched is True
+    assert oc_res.evidence["confirmation_verified"] is True
+    assert oc_res.evidence["one_click"] is True
+
+
+async def test_m3_approved_required_answers_are_filled_before_submit_and_invalid_select_rejected(
+    isolated_env: dict,
+) -> None:
+    """When approved answers satisfy required textarea & select fields, executor MUST fill BOTH before Enviar."""
+    detail_url = "https://co.computrabajo.com/ofertas-de-trabajo/oferta-OFFER002"
+    form_url = "https://co.computrabajo.com/ofertas-de-trabajo/aplicar/OFFER002"
+    confirm_url = "https://co.computrabajo.com/ofertas-de-trabajo/postulacion-confirmada/OFFER002"
+    listing = JobListing(
+        url=detail_url,
+        title="Kafka Engineer",
+        company="Andina",
+        location="Medellín",
+        description="Python + Kafka",
+        source="computrabajo",
+    )
+
+    page = _FakePage(
+        routes={detail_url: (detail_url, _fixture("detail_ok.html"))},
+        on_apply_click=(form_url, _fixture("form_unsupported_questions.html")),
+        on_submit_click=(confirm_url, _fixture("confirmation_ok.html")),
+    )
+    board = ComputrabajoBoard(
+        profile_name="answers-user",
+        page_factory=_make_page_factory(page),
+        skip_delays=True,
+    )
+    res = await board.submit_application(
+        listing,
+        "",
+        {},
+        answers={
+            "question_kafka": "4 years running production Kafka clusters",
+            "english_level": "C1",
+        },
+    )
+    assert res.outcome == "confirmed"
+    assert res.dispatched is True
+    assert any(
+        "question_kafka" in sel and val == "4 years running production Kafka clusters"
+        for sel, val in page.filled_values
+    )
+    assert any(
+        "english_level" in sel and val == "C1"
+        for sel, val in page.selected_options
+    )
+
+    # Invalid select option MUST NOT be submitted blindly -> manual
+    bad_page = _FakePage(
+        routes={detail_url: (detail_url, _fixture("detail_ok.html"))},
+        on_apply_click=(form_url, _fixture("form_unsupported_questions.html")),
+        on_submit_click=(confirm_url, _fixture("confirmation_ok.html")),
+    )
+    bad_board = ComputrabajoBoard(
+        profile_name="answers-user",
+        page_factory=_make_page_factory(bad_page),
+        skip_delays=True,
+    )
+    bad_res = await bad_board.submit_application(
+        listing,
+        "",
+        {},
+        answers={"question_kafka": "4 years", "english_level": "A1"},
+    )
+    assert bad_res.outcome == "manual"
+    assert bad_res.dispatched is False
+    assert not any("submit" in c for c in bad_page.clicks)
+
+
+async def test_m3_session_paths_never_collide_and_live_verification_overrides_old_file_mtime(
+    isolated_env: dict,
+) -> None:
+    """Distinct profiles ('alice smith' vs 'alice_smith', 'Alice' vs 'alice') NEVER share a session file;
+    and a live-verified session stays authenticated even when the cookie file is >6h old.
+    """
+    sm_space = SessionManager("computrabajo", profile_name="alice smith")
+    sm_under = SessionManager("computrabajo", profile_name="alice_smith")
+    sm_upper = SessionManager("computrabajo", profile_name="Alice")
+    sm_lower = SessionManager("computrabajo", profile_name="alice")
+
+    paths = {
+        sm_space.storage_state_path().lower(),
+        sm_under.storage_state_path().lower(),
+        sm_upper.storage_state_path().lower(),
+        sm_lower.storage_state_path().lower(),
+    }
+    assert len(paths) == 4
+
+    # Write a cookie file for 'alice smith' and backdate its mtime by 24 hours
+    session_file = Path(sm_space.storage_state_path())
+    session_file.parent.mkdir(parents=True, exist_ok=True)
+    session_file.write_text('{"cookies": [{"name": "ct_auth", "value": "still-valid"}]}', encoding="utf-8")
+    old_mtime = time.time() - (24 * 3600)
+    os.utime(session_file, (old_mtime, old_mtime))
+
+    # Before live verification, an old unverified file is expired/unconnected
+    assert sm_space.get_status()["connected"] is False
+    assert sm_under.has_storage_state() is False
+
+    # Run live verify_session() returning authenticated DOM -> MUST be connected=True, auth_state='authenticated'
+    auth_page = _FakePage(
+        routes={
+            "https://co.computrabajo.com/candidato/mi-cuenta": (
+                "https://co.computrabajo.com/candidato/mi-cuenta",
+                _fixture("form_supported.html"),
+            )
+        }
+    )
+    board = ComputrabajoBoard(
+        profile_name="alice smith",
+        page_factory=_make_page_factory(auth_page),
+        skip_delays=True,
+    )
+    verified_state = await board.verify_session()
+    assert verified_state == "authenticated"
+    status_after = sm_space.get_status()
+    assert status_after["connected"] is True
+    assert status_after["auth_state"] == "authenticated"
+    assert sm_space.exists_and_fresh() is True
+    # Neighboring profile 'alice_smith' stays strictly unconnected
+    assert sm_under.get_status()["connected"] is False
+
+
+async def test_m3_detail_page_429_503_403_errors_report_truthful_health_not_selector_changed() -> None:
+    """When all detail fetches return 429/403/503, discover() MUST report rate_limited/blocked/network_error."""
+    results_ok = _fixture("results_ok.html")
+
+    for status_code, headers, expected_health in (
+        (429, {"Retry-After": "60"}, "rate_limited"),
+        (403, {}, "blocked"),
+        (503, {}, "network_error"),
+    ):
+        def _handler(
+            request: httpx.Request,
+            code: int = status_code,
+            hdrs: dict[str, str] = headers,
+        ) -> httpx.Response:
+            if str(request.url).endswith("/trabajo-de-python"):
+                return httpx.Response(200, text=results_ok)
+            return httpx.Response(code, headers=hdrs, text="error")
+
+        board = ComputrabajoBoard(
+            country="com.co",
+            transport=httpx.MockTransport(_handler),
+            skip_delays=True,
+        )
+        res = await board.discover(
+            keywords=["python"],
+            locations=["Colombia"],
+            remote_only=False,
+            max_results=3,
+        )
+        assert res.status == expected_health
+        if expected_health == "rate_limited":
+            assert res.retry_after_seconds == 60
+
+    # And when detail pages return 200 OK with broken/unparseable markup, THEN selector_changed is reported
+    def _broken_detail(request: httpx.Request) -> httpx.Response:
+        if str(request.url).endswith("/trabajo-de-python"):
+            return httpx.Response(200, text=results_ok)
+        return httpx.Response(200, text="<html><body><div>Redesigned empty detail</div></body></html>")
+
+    broken_board = ComputrabajoBoard(
+        country="com.co",
+        transport=httpx.MockTransport(_broken_detail),
+        skip_delays=True,
+    )
+    broken_res = await broken_board.discover(
+        keywords=["python"],
+        locations=["Colombia"],
+        remote_only=False,
+        max_results=2,
+    )
+    assert broken_res.status == "selector_changed"
+
+
+def test_m3_docker_compose_and_start_sh_bind_novnc_and_local_ports_to_localhost() -> None:
+    """noVNC and unauthenticated local ports MUST bind strictly to 127.0.0.1 in Docker Compose."""
+    repo_root = Path(__file__).resolve().parents[2]
+    compose_text = (repo_root / "docker-compose.yml").read_text(encoding="utf-8")
+    assert '"127.0.0.1:6080:6080"' in compose_text
+    assert '"127.0.0.1:${BACKEND_PORT:-8000}:8000"' in compose_text
+    assert '"127.0.0.1:3000:3000"' in compose_text
+
+    start_sh = (repo_root / "back" / "start.sh").read_text(encoding="utf-8")
+    assert "-localhost -listen 127.0.0.1" in start_sh
+    assert "VNC_PASSWORD" in start_sh

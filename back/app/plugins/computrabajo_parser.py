@@ -83,15 +83,6 @@ _EMPTY_RESULT_MARKERS: tuple[re.Pattern[str], ...] = (
     re.compile(r'class=["\'][^"\']*empty_results[^"\']*["\']', re.I),
 )
 
-_CONFIRMATION_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
-    ("apply_confirmation_testid", re.compile(r'data-testid=["\']apply-confirmation["\']', re.I)),
-    ("postulacion_enviada", re.compile(r"postulaci[oó]n\s+(?:ha\s+sido\s+)?enviada", re.I)),
-    ("te_has_postulado", re.compile(r"te\s+has\s+postulado", re.I)),
-    ("aplicacion_enviada", re.compile(r"aplicaci[oó]n\s+(?:ha\s+sido\s+)?enviada", re.I)),
-    ("ya_estas_postulado", re.compile(r"ya\s+est[aá]s\s+postulado", re.I)),
-    ("visible_postulated_tag", re.compile(r'<span[^>]*class=["\'][^"\']*postulated(?![^"\']*\bhide\b)[^"\']*["\'][^>]*>\s*Postulado', re.I)),
-)
-
 _EMPLOYMENT_TYPE_MAP: dict[str, str] = {
     "FULL_TIME": "full-time",
     "PART_TIME": "part-time",
@@ -133,10 +124,21 @@ class SearchPageParseResult:
 
 
 @dataclass
+class FieldToFill:
+    tag: str
+    field_type: str
+    name: str
+    field_id: str
+    label: str
+    value: str
+
+
+@dataclass
 class ApplyPageClassification:
     kind: ApplyClassification
     message: str
     missing_fields: list[str] = field(default_factory=list)
+    fields_to_fill: list[FieldToFill] = field(default_factory=list)
     evidence: dict[str, Any] = field(default_factory=dict)
 
 
@@ -470,11 +472,103 @@ def parse_detail_html(html: str, url: str) -> JobListing | None:
     )
 
 
-class _FormFieldInspector(HTMLParser):
-    """Inspect form elements to detect supported quick-apply forms vs unsupported required questions."""
+_HIDDEN_TAGS: frozenset[str] = frozenset({"template", "script", "style", "noscript"})
+_HIDDEN_CLASSES: frozenset[str] = frozenset(
+    {"hide", "hidden", "d-none", "is-hidden", "invisible", "sr-only", "visually-hidden"}
+)
+_HIDDEN_STYLE_RE = re.compile(
+    r"(?:display\s*:\s*none|visibility\s*:\s*hidden)",
+    re.I,
+)
+_VOID_TAGS: frozenset[str] = frozenset(
+    {"area", "base", "br", "col", "embed", "hr", "img", "input", "link", "meta", "param", "source", "track", "wbr"}
+)
+
+
+def _attrs_mark_hidden(tag: str, attr_map: dict[str, str | None]) -> bool:
+    if tag in _HIDDEN_TAGS:
+        return True
+    if "hidden" in attr_map:
+        return True
+    if (attr_map.get("aria-hidden") or "").strip().lower() == "true":
+        return True
+    style = attr_map.get("style") or ""
+    if style and _HIDDEN_STYLE_RE.search(style):
+        return True
+    classes = {c.strip().lower() for c in (attr_map.get("class") or "").split() if c.strip()}
+    if classes & _HIDDEN_CLASSES:
+        return True
+    return False
+
+
+class _VisibleConfirmationInspector(HTMLParser):
+    """Extract only visible confirmation signals/text, ignoring templates, scripts, and hidden elements."""
 
     def __init__(self) -> None:
         super().__init__()
+        self._stack: list[tuple[str, bool]] = []
+        self.visible_text_chunks: list[str] = []
+        self.has_visible_confirmation_testid = False
+        self.has_visible_postulated_tag = False
+        self._in_postulated_tag = False
+        self._postulated_text: list[str] = []
+
+    def _is_hidden(self) -> bool:
+        return any(hidden for _, hidden in self._stack)
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        t = tag.lower()
+        attr_map = {k.lower(): v for k, v in attrs}
+        node_hidden = _attrs_mark_hidden(t, attr_map)
+        effectively_hidden = self._is_hidden() or node_hidden
+        if t not in _VOID_TAGS:
+            self._stack.append((t, effectively_hidden))
+
+        if not effectively_hidden:
+            testid = (attr_map.get("data-testid") or "").strip().lower()
+            if testid == "apply-confirmation":
+                self.has_visible_confirmation_testid = True
+            classes = {c.strip().lower() for c in (attr_map.get("class") or "").split() if c.strip()}
+            if "postulated" in classes or "applied-offer-tag" in attr_map:
+                self._in_postulated_tag = True
+                self._postulated_text = []
+
+    def handle_data(self, data: str) -> None:
+        if self._is_hidden():
+            return
+        self.visible_text_chunks.append(data)
+        if self._in_postulated_tag:
+            self._postulated_text.append(data)
+
+    def handle_endtag(self, tag: str) -> None:
+        t = tag.lower()
+        if self._in_postulated_tag and t in ("span", "div", "p", "a"):
+            joined = re.sub(r"\s+", " ", "".join(self._postulated_text)).strip().lower()
+            if "postulado" in joined:
+                self.has_visible_postulated_tag = True
+            self._in_postulated_tag = False
+            self._postulated_text = []
+        for idx in range(len(self._stack) - 1, -1, -1):
+            if self._stack[idx][0] == t:
+                del self._stack[idx:]
+                break
+
+    @property
+    def visible_text(self) -> str:
+        return re.sub(r"\s+", " ", "".join(self.visible_text_chunks)).strip()
+
+
+_SUPPORTED_FILL_INPUT_TYPES: frozenset[str] = frozenset(
+    {"text", "tel", "email", "number", "url", "search"}
+)
+
+
+class _FormFieldInspector(HTMLParser):
+    """Inspect visible form elements, required fields, select options, and submit buttons."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self._stack: list[tuple[str, bool]] = []
         self.has_form = False
         self.has_submit_button = False
         self.has_file_input = False
@@ -483,12 +577,24 @@ class _FormFieldInspector(HTMLParser):
         self._current_label_chunks: list[str] = []
         self._in_button = False
         self._button_text_chunks: list[str] = []
-        self._button_type = ""
-        self.required_fields: list[dict[str, str]] = []
+        self._current_select: dict[str, Any] | None = None
+        self._current_option_value: str | None = None
+        self._current_option_chunks: list[str] = []
+        self.fields: list[dict[str, Any]] = []
+
+    def _is_hidden(self) -> bool:
+        return any(hidden for _, hidden in self._stack)
 
     def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
         t = tag.lower()
         attr_map = {k.lower(): (v or "") for k, v in attrs}
+        raw_attr_map = {k.lower(): v for k, v in attrs}
+        effectively_hidden = self._is_hidden() or _attrs_mark_hidden(t, raw_attr_map)
+        if t not in _VOID_TAGS:
+            self._stack.append((t, effectively_hidden))
+        if effectively_hidden:
+            return
+
         if t == "form":
             self.has_form = True
         elif t == "label":
@@ -497,8 +603,7 @@ class _FormFieldInspector(HTMLParser):
         elif t == "button":
             self._in_button = True
             self._button_text_chunks = []
-            self._button_type = attr_map.get("type", "").lower()
-            if self._button_type == "submit":
+            if attr_map.get("type", "").lower() == "submit":
                 self.has_submit_button = True
         elif t == "input":
             itype = attr_map.get("type", "text").lower()
@@ -507,33 +612,66 @@ class _FormFieldInspector(HTMLParser):
             elif itype == "submit":
                 self.has_submit_button = True
             elif itype not in ("hidden", "button", "reset", "image"):
-                if "required" in attr_map or attr_map.get("aria-required", "").lower() == "true":
-                    self.required_fields.append(
-                        {
-                            "tag": "input",
-                            "type": itype,
-                            "name": attr_map.get("name", ""),
-                            "id": attr_map.get("id", ""),
-                            "placeholder": attr_map.get("placeholder", ""),
-                        }
-                    )
-        elif t in ("textarea", "select"):
-            if "required" in attr_map or attr_map.get("aria-required", "").lower() == "true":
-                self.required_fields.append(
+                required = (
+                    "required" in raw_attr_map
+                    or attr_map.get("aria-required", "").lower() == "true"
+                )
+                self.fields.append(
                     {
-                        "tag": t,
-                        "type": t,
+                        "tag": "input",
+                        "type": itype,
                         "name": attr_map.get("name", ""),
                         "id": attr_map.get("id", ""),
                         "placeholder": attr_map.get("placeholder", ""),
+                        "required": required,
+                        "options": [],
                     }
                 )
+        elif t == "textarea":
+            required = (
+                "required" in raw_attr_map
+                or attr_map.get("aria-required", "").lower() == "true"
+            )
+            self.fields.append(
+                {
+                    "tag": "textarea",
+                    "type": "textarea",
+                    "name": attr_map.get("name", ""),
+                    "id": attr_map.get("id", ""),
+                    "placeholder": attr_map.get("placeholder", ""),
+                    "required": required,
+                    "options": [],
+                }
+            )
+        elif t == "select":
+            required = (
+                "required" in raw_attr_map
+                or attr_map.get("aria-required", "").lower() == "true"
+            )
+            sel_entry: dict[str, Any] = {
+                "tag": "select",
+                "type": "select",
+                "name": attr_map.get("name", ""),
+                "id": attr_map.get("id", ""),
+                "placeholder": attr_map.get("placeholder", ""),
+                "required": required,
+                "options": [],
+            }
+            self.fields.append(sel_entry)
+            self._current_select = sel_entry
+        elif t == "option" and self._current_select is not None:
+            self._current_option_value = attr_map.get("value", "")
+            self._current_option_chunks = []
 
     def handle_data(self, data: str) -> None:
+        if self._is_hidden():
+            return
         if self._current_label_for is not None:
             self._current_label_chunks.append(data)
         if self._in_button:
             self._button_text_chunks.append(data)
+        if self._current_option_value is not None:
+            self._current_option_chunks.append(data)
 
     def handle_endtag(self, tag: str) -> None:
         t = tag.lower()
@@ -549,17 +687,57 @@ class _FormFieldInspector(HTMLParser):
                 self.has_submit_button = True
             self._in_button = False
             self._button_text_chunks = []
+        elif t == "option" and self._current_select is not None and self._current_option_value is not None:
+            opt_text = re.sub(r"\s+", " ", "".join(self._current_option_chunks)).strip()
+            self._current_select["options"].append((self._current_option_value, opt_text))
+            self._current_option_value = None
+            self._current_option_chunks = []
+        elif t == "select":
+            self._current_select = None
 
-    def label_for(self, field_info: dict[str, str]) -> str:
-        fid = field_info.get("id", "")
+        for idx in range(len(self._stack) - 1, -1, -1):
+            if self._stack[idx][0] == t:
+                del self._stack[idx:]
+                break
+
+    @property
+    def required_fields(self) -> list[dict[str, Any]]:
+        return [f for f in self.fields if f.get("required")]
+
+    def label_for(self, field_info: dict[str, Any]) -> str:
+        fid = str(field_info.get("id", ""))
         if fid and fid in self._labels:
             return self._labels[fid]
-        return field_info.get("name") or field_info.get("placeholder") or fid or field_info["tag"]
+        return str(
+            field_info.get("name")
+            or field_info.get("placeholder")
+            or fid
+            or field_info["tag"]
+        )
 
 
-_STANDARD_AUTOFILL_FIELDS: frozenset[str] = frozenset(
-    {"phone", "telefono", "tel", "email", "correo", "name", "nombre", "cv", "resume"}
-)
+def _lookup_field_answer(
+    fld: dict[str, Any],
+    answers_ci: dict[str, str],
+    profile_ci: dict[str, str],
+) -> str | None:
+    name_l = str(fld.get("name") or "").strip().lower()
+    id_l = str(fld.get("id") or "").strip().lower()
+    ftype = str(fld.get("type") or "").strip().lower()
+
+    for key in (name_l, id_l):
+        if key and key in answers_ci:
+            return answers_ci[key]
+    if ftype == "tel":
+        for tel_key in ("phone", "telefono", "tel"):
+            if tel_key in answers_ci:
+                return answers_ci[tel_key]
+            if tel_key in profile_ci:
+                return profile_ci[tel_key]
+    for key in (name_l, id_l):
+        if key and key in profile_ci:
+            return profile_ci[key]
+    return None
 
 
 def classify_apply_page(
@@ -572,7 +750,9 @@ def classify_apply_page(
     """Classify the page reached after clicking Apply on Computrabajo.
 
     Guarantees that CAPTCHA, session expiry, external ATS redirects, and
-    unsupported required screening questions NEVER get blindly submitted.
+    unsupported required screening questions NEVER get blindly submitted, and
+    returns the exact ``fields_to_fill`` bindings so approved answers are
+    actually written into the form before submitting.
     """
     if detect_captcha(html):
         return ApplyPageClassification(
@@ -601,7 +781,7 @@ def classify_apply_page(
     if verified_already:
         return ApplyPageClassification(
             kind="already_applied",
-            message="Computrabajo already shows this vacancy as applied",
+            message="Computrabajo shows verified application confirmation",
             evidence={"url": current_url, "confirmation_signal": signal},
         )
 
@@ -614,22 +794,67 @@ def classify_apply_page(
             evidence={"url": current_url, "has_form": inspector.has_form, "has_submit": inspector.has_submit_button},
         )
 
-    provided_keys = {k.strip().lower() for k, v in (answers or {}).items() if str(v).strip()}
-    profile_keys = {k.strip().lower() for k, v in (profile_data or {}).items() if str(v).strip()}
-    known_keys = provided_keys | profile_keys
+    answers_ci = {
+        str(k).strip().lower(): str(v).strip()
+        for k, v in (answers or {}).items()
+        if v is not None and str(v).strip()
+    }
+    profile_ci = {
+        str(k).strip().lower(): str(v).strip()
+        for k, v in (profile_data or {}).items()
+        if isinstance(v, (str, int, float)) and str(v).strip()
+    }
 
     missing: list[str] = []
-    for fld in inspector.required_fields:
-        name_l = fld.get("name", "").strip().lower()
-        id_l = fld.get("id", "").strip().lower()
-        ftype = fld.get("type", "").strip().lower()
-        if ftype == "tel" and ("phone" in known_keys or "telefono" in known_keys):
+    fields_to_fill: list[FieldToFill] = []
+
+    for fld in inspector.fields:
+        tag = str(fld["tag"])
+        ftype = str(fld["type"])
+        required = bool(fld["required"])
+        label = inspector.label_for(fld)
+        val = _lookup_field_answer(fld, answers_ci, profile_ci)
+
+        if val is None:
+            if required:
+                missing.append(label)
             continue
-        if name_l in known_keys or id_l in known_keys:
+
+        # Validate fillable field type and select options
+        if tag == "input" and ftype not in _SUPPORTED_FILL_INPUT_TYPES:
+            if required:
+                missing.append(f"{label} (unsupported input type '{ftype}')")
             continue
-        if name_l in _STANDARD_AUTOFILL_FIELDS and name_l in known_keys:
-            continue
-        missing.append(inspector.label_for(fld))
+
+        resolved_val = val
+        if tag == "select":
+            options: list[tuple[str, str]] = list(fld.get("options") or [])
+            non_empty_opts = [(ov, ot) for ov, ot in options if ov.strip() or ot.strip()]
+            if non_empty_opts:
+                matched_opt = next(
+                    (
+                        ov
+                        for ov, ot in non_empty_opts
+                        if ov.strip().lower() == val.lower() or ot.strip().lower() == val.lower()
+                    ),
+                    None,
+                )
+                if matched_opt is None:
+                    if required:
+                        missing.append(f"{label} (answer '{val}' does not match available options)")
+                    continue
+                resolved_val = matched_opt
+
+        fields_to_fill.append(
+            FieldToFill(
+                tag=tag,
+                field_type=ftype,
+                name=str(fld.get("name") or ""),
+                field_id=str(fld.get("id") or ""),
+                label=label,
+                value=resolved_val,
+            )
+        )
 
     if missing:
         return ApplyPageClassification(
@@ -645,24 +870,44 @@ def classify_apply_page(
     return ApplyPageClassification(
         kind="supported",
         message="Supported Computrabajo on-site quick-apply form verified",
+        fields_to_fill=fields_to_fill,
         evidence={
             "url": current_url,
             "has_file_input": inspector.has_file_input,
             "required_fields_count": len(inspector.required_fields),
+            "fields_to_fill_count": len(fields_to_fill),
         },
     )
 
 
+_VISIBLE_TEXT_CONFIRMATION_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
+    ("postulacion_enviada", re.compile(r"postulaci[oó]n\s+(?:ha\s+sido\s+)?enviada", re.I)),
+    ("te_has_postulado", re.compile(r"te\s+has\s+postulado", re.I)),
+    ("aplicacion_enviada", re.compile(r"aplicaci[oó]n\s+(?:ha\s+sido\s+)?enviada", re.I)),
+    ("ya_estas_postulado", re.compile(r"ya\s+est[aá]s\s+postulado", re.I)),
+)
+
+
 def verify_submission_confirmation(html: str, current_url: str = "") -> tuple[bool, str | None]:
-    """Verify explicit post-submit confirmation evidence — NEVER returns True on click alone."""
+    """Verify explicit VISIBLE post-submit confirmation evidence — NEVER matches hidden templates/scripts."""
     if detect_captcha(html):
         return False, None
     if detect_session_state(html, current_url) == "expired":
         return False, None
 
-    for signal_name, pattern in _CONFIRMATION_PATTERNS:
-        if pattern.search(html):
+    inspector = _VisibleConfirmationInspector()
+    inspector.feed(html)
+
+    if inspector.has_visible_confirmation_testid:
+        return True, "apply_confirmation_testid"
+
+    visible_text = inspector.visible_text
+    for signal_name, pattern in _VISIBLE_TEXT_CONFIRMATION_PATTERNS:
+        if pattern.search(visible_text):
             return True, signal_name
+
+    if inspector.has_visible_postulated_tag:
+        return True, "visible_postulated_tag"
 
     url_lower = (current_url or "").lower()
     if any(tok in url_lower for tok in ("postulacion-confirmada", "aplicacion-enviada", "applied=true")):
