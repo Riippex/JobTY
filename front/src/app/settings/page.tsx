@@ -3,13 +3,17 @@
 import Link from "next/link";
 import { useEffect, useState } from "react";
 import {
+  type BoardAuthState,
   type BoardLoginStatus,
+  type Profile,
   type Settings,
   connectBoard,
   disconnectBoard,
   fetchBoardLoginStatus,
+  fetchProfiles,
   fetchSettings,
   updateSettings,
+  verifyBoardSession,
 } from "@/lib/api";
 
 const PROVIDERS = ["openai", "groq", "anthropic", "gemini", "ollama"] as const;
@@ -94,89 +98,204 @@ function SaveButton({ onSave, saved }: { onSave: () => Promise<void>; saved: boo
 
 // ── Page ──────────────────────────────────────────────────────────────────────
 
-function BoardConnection({ board, label }: { board: string; label: string }) {
+const AUTH_STATE_BADGE: Record<BoardAuthState, { label: string; bg: string; color: string }> = {
+  unconnected: { label: "Not connected", bg: "rgba(148,163,184,0.14)", color: "#94a3b8" },
+  launching: { label: "Launching browser…", bg: "rgba(59,130,246,0.16)", color: "#60a5fa" },
+  waiting_for_login: { label: "Waiting for login…", bg: "rgba(59,130,246,0.16)", color: "#60a5fa" },
+  verifying: { label: "Verifying account…", bg: "rgba(168,85,247,0.16)", color: "#c084fc" },
+  authenticated: { label: "Authenticated", bg: "rgba(34,197,94,0.16)", color: "#4ade80" },
+  expired: { label: "Session expired", bg: "rgba(245,158,11,0.16)", color: "#fbbf24" },
+  challenge: { label: "Challenge / CAPTCHA", bg: "rgba(239,68,68,0.16)", color: "#f87171" },
+  error: { label: "Auth error", bg: "rgba(239,68,68,0.16)", color: "#f87171" },
+};
+
+function BoardConnection({
+  board,
+  label,
+  profileName,
+}: {
+  board: string;
+  label: string;
+  profileName?: string;
+}) {
   const [loginStatus, setLoginStatus] = useState<BoardLoginStatus | null>(null);
-  const [connecting, setConnecting] = useState(false);
+  const [busyAction, setBusyAction] = useState<"connect" | "verify" | "disconnect" | null>(null);
   const [error, setError] = useState<string | null>(null);
 
   useEffect(() => {
-    fetchBoardLoginStatus(board).then(setLoginStatus).catch(console.error);
-  }, [board]);
+    let active = true;
+    fetchBoardLoginStatus(board, profileName)
+      .then((status) => {
+        if (active) setLoginStatus(status);
+      })
+      .catch((err) => {
+        if (active) setError(err instanceof Error ? err.message : "Failed to load status");
+      });
+    return () => {
+      active = false;
+    };
+  }, [board, profileName]);
+
+  // Poll live headed-login progress while login is active
+  useEffect(() => {
+    if (!loginStatus?.in_progress) return;
+    const timer = window.setInterval(() => {
+      fetchBoardLoginStatus(board, profileName)
+        .then(setLoginStatus)
+        .catch(console.error);
+    }, 2000);
+    return () => window.clearInterval(timer);
+  }, [board, profileName, loginStatus?.in_progress]);
 
   async function handleConnect() {
-    setConnecting(true);
+    setBusyAction("connect");
     setError(null);
     try {
-      await connectBoard(board);
-      const status = await fetchBoardLoginStatus(board);
+      const status = await connectBoard(board, profileName);
       setLoginStatus(status);
     } catch (err) {
       setError(err instanceof Error ? err.message : "Connection failed");
     } finally {
-      setConnecting(false);
+      setBusyAction(null);
+    }
+  }
+
+  async function handleVerify() {
+    setBusyAction("verify");
+    setError(null);
+    try {
+      const status = await verifyBoardSession(board, profileName);
+      setLoginStatus(status);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Verification failed");
+    } finally {
+      setBusyAction(null);
     }
   }
 
   async function handleDisconnect() {
+    setBusyAction("disconnect");
+    setError(null);
     try {
-      await disconnectBoard(board);
-      setLoginStatus((prev) => prev ? { ...prev, connected: false, expires_at: null } : prev);
+      const status = await disconnectBoard(board, profileName);
+      setLoginStatus(status);
     } catch (err) {
       setError(err instanceof Error ? err.message : "Disconnect failed");
+    } finally {
+      setBusyAction(null);
     }
   }
 
-  const expiresAt = loginStatus?.expires_at
-    ? new Date(loginStatus.expires_at).toLocaleString([], { hour: "2-digit", minute: "2-digit", month: "short", day: "numeric" })
+  const authState: BoardAuthState = loginStatus?.auth_state ?? "unconnected";
+  const badge = AUTH_STATE_BADGE[authState] ?? AUTH_STATE_BADGE.unconnected;
+  const verifiedAt = loginStatus?.verified_at
+    ? new Date(loginStatus.verified_at).toLocaleString([], {
+        hour: "2-digit",
+        minute: "2-digit",
+        month: "short",
+        day: "numeric",
+      })
     : null;
 
   return (
     <div
-      className="flex items-center justify-between p-3 rounded-lg"
+      className="flex flex-col gap-2 p-3 rounded-lg"
       style={{ background: "var(--bg-elevated)", border: "1px solid var(--border)" }}
     >
-      <div className="space-y-0.5">
-        <p className="text-sm font-medium" style={{ color: "var(--text-primary)" }}>{label}</p>
-        {loginStatus?.connected ? (
+      <div className="flex items-center justify-between gap-3">
+        <div className="space-y-1 min-w-0">
+          <div className="flex items-center gap-2 flex-wrap">
+            <p className="text-sm font-medium" style={{ color: "var(--text-primary)" }}>
+              {label}
+            </p>
+            <span
+              className="text-[11px] font-medium px-2 py-0.5 rounded-full"
+              style={{ background: badge.bg, color: badge.color }}
+            >
+              {badge.label}
+            </span>
+          </div>
           <p className="text-xs" style={{ color: "var(--text-muted)" }}>
-            Connected · expires {expiresAt}
+            {loginStatus?.message ||
+              (loginStatus?.connected && verifiedAt
+                ? `Verified ${verifiedAt}`
+                : "Profile-isolated session — connect before applying on this board")}
           </p>
-        ) : (
-          <p className="text-xs" style={{ color: "var(--text-muted)" }}>
-            Not connected — bot will search without an account
-          </p>
-        )}
-        {error && <p className="text-xs text-red-400">{error}</p>}
+          {error && <p className="text-xs text-red-400">{error}</p>}
+        </div>
+
+        <div className="flex items-center gap-2 shrink-0">
+          {loginStatus?.has_session_file && !loginStatus?.in_progress && (
+            <button
+              type="button"
+              onClick={() => void handleVerify()}
+              disabled={busyAction !== null}
+              className="px-2.5 py-1.5 rounded-lg text-xs font-medium disabled:opacity-50"
+              style={{
+                background: "var(--bg-card)",
+                color: "var(--text-secondary)",
+                border: "1px solid var(--border)",
+              }}
+            >
+              {busyAction === "verify" ? "Verifying…" : "Verify"}
+            </button>
+          )}
+          {loginStatus?.connected ? (
+            <button
+              type="button"
+              onClick={() => void handleDisconnect()}
+              disabled={busyAction !== null}
+              className="px-3 py-1.5 rounded-lg text-xs font-medium transition-opacity disabled:opacity-50"
+              style={{
+                background: "rgba(239,68,68,0.12)",
+                color: "#f87171",
+                border: "1px solid rgba(239,68,68,0.3)",
+              }}
+            >
+              Disconnect
+            </button>
+          ) : (
+            <button
+              type="button"
+              onClick={() => void handleConnect()}
+              disabled={busyAction !== null || Boolean(loginStatus?.in_progress)}
+              className="px-3 py-1.5 rounded-lg text-xs font-semibold transition-opacity disabled:opacity-50"
+              style={{ background: "var(--accent)", color: "white" }}
+            >
+              {loginStatus?.in_progress || busyAction === "connect"
+                ? "Waiting for login…"
+                : authState === "expired" || authState === "challenge"
+                  ? "Reconnect"
+                  : "Connect"}
+            </button>
+          )}
+        </div>
       </div>
 
-      <div className="flex items-center gap-2 shrink-0 ml-4">
-        {loginStatus?.connected ? (
-          <button
-            type="button"
-            onClick={() => void handleDisconnect()}
-            className="px-3 py-1.5 rounded-lg text-xs font-medium transition-opacity"
-            style={{ background: "rgba(239,68,68,0.12)", color: "#f87171", border: "1px solid rgba(239,68,68,0.3)" }}
+      {loginStatus?.in_progress && loginStatus.viewer_url && (
+        <div
+          className="flex items-center justify-between gap-2 px-2.5 py-2 rounded text-xs"
+          style={{ background: "rgba(59,130,246,0.1)", color: "#93c5fd" }}
+        >
+          <span>Open the browser viewer to complete sign-in:</span>
+          <a
+            href={loginStatus.viewer_url}
+            target="_blank"
+            rel="noopener noreferrer"
+            className="font-semibold underline shrink-0"
           >
-            Disconnect
-          </button>
-        ) : (
-          <button
-            type="button"
-            onClick={() => void handleConnect()}
-            disabled={connecting}
-            className="px-3 py-1.5 rounded-lg text-xs font-semibold transition-opacity disabled:opacity-50"
-            style={{ background: "var(--accent)", color: "white" }}
-          >
-            {connecting ? "Waiting for login…" : "Connect"}
-          </button>
-        )}
-      </div>
+            Open noVNC Viewer ↗
+          </a>
+        </div>
+      )}
     </div>
   );
 }
 
 export default function SettingsPage() {
   const [settings, setSettings] = useState<Settings | null>(null);
+  const [profiles, setProfiles] = useState<Profile[]>([]);
+  const [selectedProfile, setSelectedProfile] = useState<string>("");
   const [llmSaved, setLlmSaved] = useState(false);
   const [botSaved, setBotSaved] = useState(false);
 
@@ -211,6 +330,13 @@ export default function SettingsPage() {
       setBoards(s.enabled_boards);
       setComputrabajoCountry(s.computrabajo_country);
     }).catch(console.error);
+    fetchProfiles()
+      .then((list) => {
+        setProfiles(list);
+        const active = list.find((p) => p.is_active) ?? list[0];
+        if (active) setSelectedProfile(active.name);
+      })
+      .catch(console.error);
   }, []);
 
   function toggleBoard(board: string) {
@@ -412,12 +538,43 @@ export default function SettingsPage() {
       {/* Job Board Connections */}
       <Section title="Job Board Connections">
         <p className="text-xs px-3 py-2 rounded-lg" style={{ background: "var(--hover-bg-strong)", color: "var(--text-secondary)", border: "1px solid var(--border)" }}>
-          Click Connect to open a browser window and log in with any method (Google, email, OAuth). Session cookies are saved locally for 6 hours — no passwords stored.
+          Sessions are isolated per profile and verified against live account state rather than file age. Click Connect to launch headed sign-in (or open the noVNC viewer inside Docker) — no passwords are stored.
         </p>
 
+        {profiles.length > 0 && (
+          <Field label="Profile for board sessions">
+            <select
+              value={selectedProfile}
+              onChange={(e) => setSelectedProfile(e.target.value)}
+              aria-label="Profile for board sessions"
+              className="w-full px-3 py-2 rounded-lg text-sm outline-none"
+              style={{
+                background: "var(--bg-elevated)",
+                border: "1px solid var(--border)",
+                color: "var(--text-primary)",
+              }}
+            >
+              {profiles.map((p) => (
+                <option key={p.id} value={p.name}>
+                  {p.name}
+                  {p.is_active ? " (active)" : ""}
+                </option>
+              ))}
+            </select>
+          </Field>
+        )}
+
         <div className="space-y-3">
-          <BoardConnection board="indeed" label="Indeed" />
-          <BoardConnection board="computrabajo" label="Computrabajo" />
+          <BoardConnection
+            board="computrabajo"
+            label="Computrabajo (M3 target board)"
+            profileName={selectedProfile || undefined}
+          />
+          <BoardConnection
+            board="indeed"
+            label="Indeed (experimental)"
+            profileName={selectedProfile || undefined}
+          />
         </div>
 
         <Field label="Computrabajo country" hint="Domain suffix used for search and apply">

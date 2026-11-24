@@ -23,7 +23,15 @@ from app.plugins import greenhouse as greenhouse_plugin
 from app.plugins import remotive as remotive_plugin
 from app.plugins.base_board import BaseJobBoard, JobListing, SubmissionResult
 from app.routers import profiles as profiles_router
-from app.services import agent_runner, config_store, cv_parser, discovery_service, llm_provider
+from app.services import (
+    agent_runner,
+    config_store,
+    cv_parser,
+    discovery_service,
+    llm_provider,
+    login_manager,
+    session_manager,
+)
 from app.services.url_normalizer import normalize_job_url
 
 
@@ -130,6 +138,7 @@ class FakeJobBoard(BaseJobBoard):
 def _reset_runtime_singletons() -> None:
     agent_runner.reset_runner_state()
     discovery_service.reset_source_health()
+    login_manager.reset_login_manager()
     llm_provider.reset_provider()
     app_main._ws_clients.clear()
 
@@ -155,6 +164,8 @@ async def isolated_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Async
 
     profiles_dir = tmp_path / "profiles"
     profiles_dir.mkdir(parents=True, exist_ok=True)
+    sessions_dir = tmp_path / "sessions"
+    sessions_dir.mkdir(parents=True, exist_ok=True)
     cache_dir = tmp_path / "cache"
     cache_dir.mkdir(parents=True, exist_ok=True)
     config_path = tmp_path / "config.json"
@@ -165,6 +176,7 @@ async def isolated_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Async
     monkeypatch.setattr(agent_runner, "AsyncSessionLocal", test_session_factory)
     monkeypatch.setattr(profiles_router, "PROFILES_DIR", profiles_dir)
     monkeypatch.setattr(cv_parser, "PROFILES_DIR", profiles_dir)
+    monkeypatch.setattr(session_manager, "SESSIONS_DIR", sessions_dir)
     monkeypatch.setattr(config_store, "CONFIG_PATH", config_path)
     monkeypatch.setattr(remotive_plugin, "DEFAULT_CACHE_PATH", cache_dir / "remotive_snapshot.json")
     monkeypatch.setattr(greenhouse_plugin, "DEFAULT_CACHE_DIR", cache_dir)
@@ -185,6 +197,7 @@ async def isolated_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Async
             "engine": test_engine,
             "session_factory": test_session_factory,
             "profiles_dir": profiles_dir,
+            "sessions_dir": sessions_dir,
             "config_path": config_path,
             "db_path": db_path,
         }

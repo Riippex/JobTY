@@ -250,6 +250,7 @@ async def run_discovery(
             coverage_summary[key] += int(result.coverage.get(key, 0))
 
         for listing in result.listings:
+            extra = listing.extra if isinstance(listing.extra, dict) else {}
             job_row, created = await upsert_vacancy(
                 db,
                 profile_id=profile.id,
@@ -260,6 +261,10 @@ async def run_discovery(
                 source=listing.source or source.source_id,
                 location=listing.location or None,
                 salary_text=listing.salary,
+                salary_min=extra.get("salary_min"),
+                salary_max=extra.get("salary_max"),
+                salary_currency=extra.get("salary_currency"),
+                salary_period=extra.get("salary_period"),
                 remote=listing.remote,
                 job_type=listing.job_type,
             )

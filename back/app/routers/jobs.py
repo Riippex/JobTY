@@ -248,7 +248,7 @@ async def apply_approved_job(
             profile_row,
             attempt_id=req.attempt_id,
         )
-        board = resolve_board_for_source(job.source)
+        board = resolve_board_for_source(job.source, profile_name=profile_row.name)
         cv_path = str(profiles_router._cv_path(profile_row.name))
         attempt, result, executed = await execute_attempt(
             db,

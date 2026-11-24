@@ -1,111 +1,341 @@
-"""Computrabajo job-board plugin.
+"""Computrabajo job-board plugin — M3 certified board implementation.
 
-Computrabajo is the leading job board in Latin America (Colombia, Mexico,
-Argentina, Peru, Chile, etc.). It does not require login for searching and
-has relatively relaxed anti-bot measures.
-
-Apply strategy: most listings redirect to the company's own ATS. We detect
-the "Aplicar" button and click it; if it stays on-site we attempt to fill
-the form, otherwise we return False so the agent logs it as a manual task.
-
-Configuration:
-    COMPUTRABAJO_COUNTRY  — country domain suffix, e.g. "com.co" (default),
-                            "com.mx", "com.ar", "com.pe", "cl"
+Key M3 guarantees:
+  - Uses current Computrabajo search URLs (``https://{cc}.computrabajo.com/trabajo-de-{slug}``)
+    and collects stable vacancy URLs BEFORE navigating to detail pages (never
+    reuses detached DOM card handles across navigation).
+  - Separates discovery limits (``max_results``) from submission caps
+    (``max_applications``) and explicitly distinguishes ``ok``, ``empty``,
+    ``blocked``, ``auth_required``, ``selector_changed``, and ``network_error``.
+  - Parses complete vacancies from Schema.org ``JobPosting`` JSON-LD (title,
+    company, location, description, structured salary, employment type, remote)
+    with DOM fallbacks.
+  - Isolates browser sessions by ``(profile_name, "computrabajo")`` and
+    verifies live authenticated account state independently of file age.
+  - Returns typed ``SubmissionResult`` outcomes (``confirmed | manual |
+    blocked | failed | unknown``):
+      * External ATS redirects -> ``manual``
+      * Unsupported required screening questions -> ``manual`` (lists missing fields)
+      * CAPTCHA / session expiry -> ``blocked`` (marks session challenge/expired)
+      * Click without verified post-submit confirmation -> ``unknown`` (NEVER ``confirmed``)
+      * Explicit post-submit confirmation signal -> ``confirmed`` with evidence
 """
+
+from __future__ import annotations
 
 import asyncio
 import logging
 import random
+from collections.abc import Callable
+from datetime import UTC, datetime
 from pathlib import Path
-from urllib.parse import quote_plus
+from typing import TYPE_CHECKING, Any
 
-from playwright.async_api import Browser, BrowserContext, Page, async_playwright
+import httpx
 
-from app.plugins.base_board import BaseJobBoard, CaptchaDetectedError, JobListing
+from app.plugins.base_board import (
+    BaseJobBoard,
+    CaptchaDetectedError,
+    DiscoveryResult,
+    JobListing,
+    SourceCapabilities,
+    SubmissionResult,
+)
+from app.plugins.computrabajo_parser import (
+    build_search_url,
+    classify_apply_page,
+    detect_captcha,
+    detect_session_state,
+    extract_result_urls,
+    parse_detail_html,
+    resolve_computrabajo_base_url,
+    verify_submission_confirmation,
+)
 from app.services import config_store
-from app.services.session_manager import SessionManager
+from app.services.session_manager import AuthState, SessionManager
+
+if TYPE_CHECKING:
+    from playwright.async_api import Browser, BrowserContext, Page
 
 logger = logging.getLogger(__name__)
-
-_BASE_DOMAIN = "computrabajo.com.co"  # default: Colombia
 
 _UA = (
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
     "AppleWebKit/537.36 (KHTML, like Gecko) "
     "Chrome/131.0.0.0 Safari/537.36"
 )
-_ARGS = ["--disable-blink-features=AutomationControlled", "--no-sandbox", "--disable-dev-shm-usage"]
-
-
-# ---------------------------------------------------------------------------
-# Helpers
-# ---------------------------------------------------------------------------
+_ARGS = [
+    "--disable-blink-features=AutomationControlled",
+    "--no-sandbox",
+    "--disable-dev-shm-usage",
+]
+_HTTP_HEADERS = {
+    "User-Agent": _UA,
+    "Accept-Language": "es-CO,es;q=0.9,en;q=0.8",
+}
 
 
 async def _pause(low: float = 0.8, high: float = 2.5) -> None:
     await asyncio.sleep(random.uniform(low, high))
 
 
-# ---------------------------------------------------------------------------
-# Plugin
-# ---------------------------------------------------------------------------
-
-
 class ComputrabajoBoard(BaseJobBoard):
-    """Playwright-based Computrabajo automation plugin."""
+    """Computrabajo automation plugin with HTTP/Playwright discovery and verified apply."""
 
-    def __init__(self) -> None:
-        country = str(config_store.get("computrabajo_country") or _BASE_DOMAIN)
-        # Accept either "com.co" or "computrabajo.com.co"
-        self._base = f"https://www.{country}" if not country.startswith("http") else country
-        if "computrabajo" not in self._base:
-            self._base = f"https://www.computrabajo.{country}"
+    capabilities = SourceCapabilities(
+        can_discover=True,
+        can_apply=True,
+        requires_browser=True,
+        requires_auth=False,
+        attribution_required=False,
+        attribution_label="Computrabajo",
+    )
+
+    def __init__(
+        self,
+        *,
+        profile_name: str | None = None,
+        country: str | None = None,
+        transport: httpx.AsyncBaseTransport | None = None,
+        page_factory: Callable[..., Any] | None = None,
+        skip_delays: bool = False,
+    ) -> None:
+        resolved_country = country or str(config_store.get("computrabajo_country") or "com.co")
+        self._base = resolve_computrabajo_base_url(resolved_country)
+        self._profile_name = profile_name
+        self._transport = transport
+        self._page_factory = page_factory
+        self._skip_delays = skip_delays
 
         self._headless: bool = bool(
             config_store.get("playwright_headless")
-            if config_store.get("playwright_headless") is not None else True
+            if config_store.get("playwright_headless") is not None
+            else True
         )
         self._slow_mo: float = float(config_store.get("playwright_slow_mo") or 0)
         self._timeout: float = float(config_store.get("playwright_timeout") or 30_000)
-        self._max_apps: int = int(config_store.get("max_applications_per_run") or 5)
+        self._max_discovery: int = int(config_store.get("max_discovery_per_source") or 20)
+
+    @property
+    def source_id(self) -> str:
+        return "computrabajo"
+
+    def session_manager(self) -> SessionManager:
+        return SessionManager("computrabajo", profile_name=self._profile_name)
+
+    def _build_search_url(
+        self,
+        keywords: list[str],
+        locations: list[str],
+        remote_only: bool,
+    ) -> str:
+        return build_search_url(self._base, keywords, locations, remote_only)
+
+    async def _maybe_pause(self, low: float = 0.8, high: float = 2.5) -> None:
+        if not self._skip_delays:
+            await _pause(low, high)
 
     # ------------------------------------------------------------------
-    # Public API
+    # Session login & live verification (profile-isolated)
     # ------------------------------------------------------------------
 
-    async def manual_login(self) -> None:
-        """Open a non-headless browser so the user can log in manually, then save cookies."""
-        sm = SessionManager("computrabajo")
-        login_url = f"{self._base}/login"
-        async with async_playwright() as pw:
-            browser = await pw.chromium.launch(headless=False, slow_mo=0, args=_ARGS)
-            context = await browser.new_context(user_agent=_UA, locale="es-CO")
-            page = await context.new_page()
-            page.set_default_timeout(300_000)
+    async def verify_session(self) -> AuthState:
+        """Verify saved session against Computrabajo account page independently of file age."""
+        sm = self.session_manager()
+        if not sm.has_storage_state():
+            sm.write_metadata(auth_state="unconnected", message="No saved session for this profile")
+            return "unconnected"
 
+        account_url = f"{self._base}/candidato/mi-cuenta"
+        try:
+            async with self._open_page(storage_state=sm.storage_state_path()) as (_, page):
+                await page.goto(account_url, wait_until="domcontentloaded")
+                await self._maybe_pause(0.4, 1.0)
+                html = await page.content()
+                state = detect_session_state(html, page.url)
+                if state == "authenticated":
+                    sm.mark_authenticated(message="Verified authenticated Computrabajo account")
+                    return "authenticated"
+                if state == "challenge":
+                    sm.mark_challenge("CAPTCHA challenge encountered during session verification")
+                    return "challenge"
+                sm.mark_expired("Computrabajo session is expired or unauthenticated")
+                return "expired"
+        except Exception as exc:
+            sm.mark_error(f"Session verification failed: {exc}")
+            return "error"
+
+    async def manual_login(
+        self,
+        *,
+        on_progress: Callable[[AuthState, str], None] | None = None,
+    ) -> None:
+        """Open a headed browser for manual login, verify authenticated DOM state, then save."""
+        sm = self.session_manager()
+        login_url = f"{self._base}/candidato/login"
+        account_url = f"{self._base}/candidato/mi-cuenta"
+
+        if on_progress:
+            on_progress("launching", "Opening Computrabajo login page")
+
+        async with self._open_page(headless=False, timeout_ms=300_000) as (context, page):
             await page.goto(login_url, wait_until="domcontentloaded")
-            logger.info("Computrabajo: browser open — please log in. Waiting up to 5 minutes…")
+            if on_progress:
+                on_progress("waiting_for_login", "Complete sign-in in the Computrabajo browser window")
 
-            try:
-                await page.wait_for_url(
-                    lambda url: "computrabajo" in url and not any(
-                        p in url for p in ("login", "acceso", "signin")
-                    ),
-                    timeout=300_000,
-                )
-            except Exception as exc:
-                await context.close()
-                await browser.close()
-                raise RuntimeError(f"Computrabajo login timed out or cancelled: {exc}") from exc
+            await page.wait_for_url(
+                lambda url: "computrabajo" in url
+                and not any(p in url.lower() for p in ("login", "acceso", "signin", "ingresar")),
+                timeout=300_000,
+            )
+            if on_progress:
+                on_progress("verifying", "Verifying authenticated Computrabajo account state")
 
-            await asyncio.sleep(2)
-            await sm.save(context)
-            await context.close()
-            await browser.close()
-            logger.info("Computrabajo session saved")
+            await self._maybe_pause(1.0, 2.0)
+            html = await page.content()
+            state = detect_session_state(html, page.url)
+            if state != "authenticated":
+                # Explicitly navigate to candidate account page to verify real auth
+                await page.goto(account_url, wait_until="domcontentloaded")
+                await self._maybe_pause(0.5, 1.0)
+                html = await page.content()
+                state = detect_session_state(html, page.url)
+
+            if state == "challenge":
+                sm.mark_challenge("Security challenge detected during Computrabajo login")
+                raise CaptchaDetectedError("CAPTCHA or security challenge encountered during login")
+            if state != "authenticated":
+                sm.mark_expired("Login did not reach a verified authenticated candidate account")
+                raise RuntimeError("Could not verify authenticated Computrabajo account after login")
+
+            await sm.save(
+                context,
+                verified=True,
+                message="Verified authenticated Computrabajo session",
+            )
+            if on_progress:
+                on_progress("authenticated", "Computrabajo account verified and session saved")
 
     async def is_available(self) -> bool:
-        return True  # No auth needed for search
+        return True
+
+    # ------------------------------------------------------------------
+    # Discovery — stable URLs first, separate limit, typed health outcomes
+    # ------------------------------------------------------------------
+
+    async def discover(
+        self,
+        *,
+        keywords: list[str],
+        locations: list[str],
+        remote_only: bool,
+        max_results: int = 20,
+    ) -> DiscoveryResult:
+        """Discover complete vacancies via read-only HTTP (or injected transport).
+
+        Collects stable vacancy URLs from search results first, then fetches
+        each detail page independently without holding DOM handles.
+        """
+        now_iso = datetime.now(UTC).isoformat()
+        search_url = self._build_search_url(keywords, locations, remote_only)
+        limit = max(0, max_results)
+
+        try:
+            async with httpx.AsyncClient(
+                headers=_HTTP_HEADERS,
+                follow_redirects=True,
+                timeout=self._timeout / 1000.0,
+                transport=self._transport,
+            ) as client:
+                resp = await client.get(search_url)
+                if resp.status_code == 429:
+                    return DiscoveryResult(
+                        source=self.source_id,
+                        status="rate_limited",
+                        fetched_at=now_iso,
+                        queries_run=[search_url],
+                        message="Computrabajo returned HTTP 429 rate limit",
+                    )
+                if resp.status_code in (401, 403):
+                    return DiscoveryResult(
+                        source=self.source_id,
+                        status="blocked",
+                        fetched_at=now_iso,
+                        queries_run=[search_url],
+                        message=f"Computrabajo blocked search request (HTTP {resp.status_code})",
+                    )
+                if resp.status_code >= 400:
+                    return DiscoveryResult(
+                        source=self.source_id,
+                        status="network_error",
+                        fetched_at=now_iso,
+                        queries_run=[search_url],
+                        message=f"Computrabajo search returned HTTP {resp.status_code}",
+                    )
+
+                parsed_search = extract_result_urls(resp.text, self._base)
+                if parsed_search.status != "ok":
+                    return DiscoveryResult(
+                        source=self.source_id,
+                        status=parsed_search.status,
+                        fetched_at=now_iso,
+                        queries_run=[search_url],
+                        message=parsed_search.message,
+                    )
+
+                # Snapshot stable URLs BEFORE fetching any details
+                target_urls = parsed_search.urls[:limit]
+                listings: list[JobListing] = []
+                detail_errors: list[str] = []
+
+                for job_url in target_urls:
+                    try:
+                        d_resp = await client.get(job_url)
+                        if d_resp.status_code >= 400:
+                            detail_errors.append(f"{job_url}: HTTP {d_resp.status_code}")
+                            continue
+                        if detect_captcha(d_resp.text):
+                            detail_errors.append(f"{job_url}: CAPTCHA detected")
+                            break
+                        listing = parse_detail_html(d_resp.text, str(d_resp.url))
+                        if listing is not None:
+                            listings.append(listing)
+                        else:
+                            detail_errors.append(f"{job_url}: could not extract job details")
+                    except httpx.HTTPError as exc:
+                        detail_errors.append(f"{job_url}: {exc}")
+
+                if not listings and detail_errors:
+                    status = "blocked" if any("CAPTCHA" in e for e in detail_errors) else "selector_changed"
+                    return DiscoveryResult(
+                        source=self.source_id,
+                        status=status,  # type: ignore[arg-type]
+                        fetched_at=now_iso,
+                        total_fetched=len(parsed_search.urls),
+                        matched_count=0,
+                        queries_run=[search_url],
+                        message="; ".join(detail_errors[:3]),
+                    )
+
+                final_status = "partial" if detail_errors else ("ok" if listings else "empty")
+                return DiscoveryResult(
+                    source=self.source_id,
+                    status=final_status,  # type: ignore[arg-type]
+                    listings=listings,
+                    fetched_at=now_iso,
+                    total_fetched=len(parsed_search.urls),
+                    matched_count=len(listings),
+                    queries_run=[search_url],
+                    message="; ".join(detail_errors[:3]) if detail_errors else None,
+                )
+        except httpx.HTTPError as exc:
+            return DiscoveryResult(
+                source=self.source_id,
+                status="network_error",
+                fetched_at=now_iso,
+                queries_run=[search_url],
+                message=f"Computrabajo network error: {exc}",
+            )
 
     async def search(
         self,
@@ -113,240 +343,302 @@ class ComputrabajoBoard(BaseJobBoard):
         locations: list[str],
         remote_only: bool,
     ) -> list[JobListing]:
-        listings: list[JobListing] = []
+        """Search Computrabajo using typed ``discover()`` and raise on CAPTCHA/block."""
+        result = await self.discover(
+            keywords=keywords,
+            locations=locations,
+            remote_only=remote_only,
+            max_results=self._max_discovery,
+        )
+        if result.status == "blocked":
+            raise CaptchaDetectedError(result.message or "Computrabajo search blocked")
+        if result.status in ("network_error", "rate_limited", "selector_changed", "auth_required"):
+            raise RuntimeError(result.message or f"Computrabajo discovery failed ({result.status})")
+        return result.listings
 
-        sm = SessionManager("computrabajo")
-        async with async_playwright() as pw:
-            browser = await self._launch(pw)
-            ctx_kwargs: dict = {}
-            if sm.exists_and_fresh():
-                ctx_kwargs["storage_state"] = sm.storage_state_path()
-                logger.debug("Computrabajo: using saved session for search")
-            context, page = await self._new_page(browser, **ctx_kwargs)
-
-            try:
-                url = self._build_search_url(keywords, locations, remote_only)
-                await page.goto(url, wait_until="domcontentloaded")
-                await _pause()
-                await self._check_captcha(page)
-
-                listings = await self._scrape_listings(page)
-
-            except CaptchaDetectedError:
-                raise
-            except Exception as exc:
-                logger.error("Computrabajo search failed: %s", exc)
-                await self._screenshot(page, "computrabajo_search_error")
-            finally:
-                await context.close()
-                await browser.close()
-
-        return listings[: self._max_apps]
+    # ------------------------------------------------------------------
+    # Typed application executor — verified confirmation, NEVER click-only
+    # ------------------------------------------------------------------
 
     async def apply(self, job: JobListing, cv_path: str, profile_data: dict) -> bool:
-        """Click Aplicar and attempt on-site form. Returns False for external redirects."""
-        sm = SessionManager("computrabajo")
-        async with async_playwright() as pw:
-            browser = await self._launch(pw)
-            ctx_kwargs: dict = {}
-            if sm.exists_and_fresh():
-                ctx_kwargs["storage_state"] = sm.storage_state_path()
-                logger.debug("Computrabajo: using saved session for apply")
-            context, page = await self._new_page(browser, **ctx_kwargs)
+        """Legacy boolean shim delegating to ``submit_application()``."""
+        res = await self.submit_application(job, cv_path, profile_data)
+        return res.outcome == "confirmed"
 
-            try:
+    async def submit_application(
+        self,
+        job: JobListing,
+        cv_path: str,
+        profile_data: dict,
+        *,
+        answers: dict[str, Any] | None = None,
+    ) -> SubmissionResult:
+        """Execute a Computrabajo application and verify explicit post-submit confirmation.
+
+        Shared by BOTH assisted and automatic modes via ``application_service.execute_attempt``.
+        """
+        sm = self.session_manager()
+        storage_state = sm.storage_state_path() if sm.has_storage_state() else None
+        dispatched = False
+
+        try:
+            async with self._open_page(storage_state=storage_state) as (_, page):
                 await page.goto(job.url, wait_until="domcontentloaded")
-                await _pause()
-                await self._check_captcha(page)
+                await self._maybe_pause(0.5, 1.2)
+                detail_html = await page.content()
 
-                apply_btn = page.locator("a.btn_apply, a[data-testid='btn-apply'], a.js-o-link-bold").first
+                if detect_captcha(detail_html):
+                    sm.mark_challenge("CAPTCHA blocked vacancy page on Computrabajo")
+                    return SubmissionResult(
+                        outcome="blocked",
+                        dispatched=False,
+                        message="CAPTCHA detected on Computrabajo vacancy page",
+                        evidence={"board": self.source_id, "url": page.url, "blocked_reason": "captcha"},
+                    )
+
+                if detect_session_state(detail_html, page.url) == "expired":
+                    sm.mark_expired("Computrabajo session expired before opening apply form")
+                    return SubmissionResult(
+                        outcome="blocked",
+                        dispatched=False,
+                        message="Computrabajo login required or session expired — reconnect in Settings",
+                        evidence={"board": self.source_id, "url": page.url, "auth_required": True},
+                    )
+
+                # If vacancy already displays confirmed Postulado tag, never double-submit
+                already_confirmed, already_sig = verify_submission_confirmation(detail_html, page.url)
+                if already_confirmed:
+                    return SubmissionResult(
+                        outcome="manual",
+                        dispatched=False,
+                        message="Computrabajo already displays this vacancy as applied — review manually",
+                        evidence={"board": self.source_id, "url": page.url, "signal": already_sig},
+                    )
+
+                apply_btn = page.locator(
+                    "a.btn_apply, a[data-testid='btn-apply'], button[data-testid='btn-apply']"
+                ).first
                 if await apply_btn.count() == 0:
-                    logger.info("Computrabajo: no apply button on %s", job.url)
-                    return False
+                    return SubmissionResult(
+                        outcome="manual",
+                        dispatched=False,
+                        message="No on-site Apply button found on Computrabajo vacancy",
+                        evidence={"board": self.source_id, "url": page.url},
+                    )
 
-                original_url = page.url
                 await apply_btn.click()
-                await _pause(1.5, 3.0)
+                await self._maybe_pause(1.0, 2.0)
 
-                # If page stayed on Computrabajo, it's an on-site form
-                if "computrabajo" in page.url:
-                    return await self._fill_onsite_form(page, cv_path, profile_data)
-
-                # Redirected to external ATS — can't automate
-                logger.info(
-                    "Computrabajo: %s redirects to external ATS (%s) — marking as manual",
-                    original_url, page.url,
+                form_html = await page.content()
+                classification = classify_apply_page(
+                    form_html,
+                    page.url,
+                    answers=answers,
+                    profile_data=profile_data,
                 )
-                return False
 
-            except CaptchaDetectedError:
-                raise
-            except Exception as exc:
-                logger.error("Computrabajo apply failed for %s: %s", job.url, exc)
-                await self._screenshot(page, "computrabajo_apply_error")
-                return False
-            finally:
-                await context.close()
-                await browser.close()
+                if classification.kind == "blocked_captcha":
+                    sm.mark_challenge(classification.message)
+                    return SubmissionResult(
+                        outcome="blocked",
+                        dispatched=False,
+                        message=classification.message,
+                        evidence={"board": self.source_id, **classification.evidence},
+                    )
+                if classification.kind == "blocked_auth_required":
+                    sm.mark_expired(classification.message)
+                    return SubmissionResult(
+                        outcome="blocked",
+                        dispatched=False,
+                        message=classification.message,
+                        evidence={"board": self.source_id, **classification.evidence},
+                    )
+                if classification.kind in (
+                    "manual_external_ats",
+                    "manual_unsupported_questions",
+                    "manual_no_form",
+                    "already_applied",
+                ):
+                    return SubmissionResult(
+                        outcome="manual",
+                        dispatched=False,
+                        message=classification.message,
+                        evidence={
+                            "board": self.source_id,
+                            "classification": classification.kind,
+                            **classification.evidence,
+                        },
+                    )
+
+                # Supported on-site quick-apply form: attach frozen CV PDF + fill known fields
+                cv_input = page.locator("input[type='file']").first
+                if await cv_input.count() > 0 and cv_path and Path(cv_path).is_file():
+                    await cv_input.set_input_files(cv_path)
+                    await self._maybe_pause(0.4, 0.9)
+
+                phone = str((answers or {}).get("phone") or profile_data.get("phone") or "").strip()
+                if phone:
+                    phone_input = page.locator("input[type='tel'], input[name*='phone'], input[name*='telefono']").first
+                    if await phone_input.count() > 0:
+                        await phone_input.fill(phone)
+                        await self._maybe_pause(0.2, 0.5)
+
+                submit = page.locator("button[type='submit'], input[type='submit']").first
+                if await submit.count() == 0:
+                    return SubmissionResult(
+                        outcome="manual",
+                        dispatched=False,
+                        message="Submit button missing on Computrabajo form — complete manually",
+                        evidence={"board": self.source_id, "url": page.url},
+                    )
+
+                # Mark dispatched right as we click submit; any post-click uncertainty -> 'unknown'
+                dispatched = True
+                await submit.click()
+                await self._maybe_pause(1.0, 2.0)
+
+                post_html = await page.content()
+                post_url = page.url
+
+                verified, signal = verify_submission_confirmation(post_html, post_url)
+                if verified:
+                    sm.mark_authenticated(message="Verified active session on confirmed submission")
+                    return SubmissionResult(
+                        outcome="confirmed",
+                        dispatched=True,
+                        message=f"Computrabajo application confirmed ({signal})",
+                        evidence={
+                            "board": self.source_id,
+                            "url": job.url,
+                            "final_url": post_url,
+                            "confirmation_verified": True,
+                            "confirmation_signal": signal,
+                        },
+                    )
+
+                # Submit clicked, but NO verifiable confirmation signal -> MUST be 'unknown'!
+                post_session = detect_session_state(post_html, post_url)
+                if post_session == "challenge":
+                    sm.mark_challenge("CAPTCHA appeared after submit click")
+                elif post_session == "expired":
+                    sm.mark_expired("Session expired after submit click")
+
+                return SubmissionResult(
+                    outcome="unknown",
+                    dispatched=True,
+                    message=(
+                        "Submit button clicked on Computrabajo, but no explicit post-submit "
+                        "confirmation signal was detected — reconcile before retrying"
+                    ),
+                    evidence={
+                        "board": self.source_id,
+                        "url": job.url,
+                        "final_url": post_url,
+                        "confirmation_verified": False,
+                        "post_session_state": post_session,
+                    },
+                )
+
+        except CaptchaDetectedError as exc:
+            sm.mark_challenge(str(exc))
+            return SubmissionResult(
+                outcome="unknown" if dispatched else "blocked",
+                dispatched=dispatched,
+                message=str(exc),
+                evidence={"board": self.source_id, "url": job.url, "blocked_reason": "captcha"},
+            )
+        except Exception as exc:
+            logger.error("Computrabajo submit_application error for %s: %s", job.url, exc)
+            return SubmissionResult(
+                outcome="unknown" if dispatched else "failed",
+                dispatched=dispatched,
+                message=f"Computrabajo submission error: {exc}",
+                evidence={"board": self.source_id, "url": job.url},
+            )
 
     # ------------------------------------------------------------------
-    # Internal
+    # Browser context manager (supports injected fake page for tests)
     # ------------------------------------------------------------------
 
-    def _build_search_url(self, keywords: list[str], locations: list[str], remote_only: bool) -> str:
-        q = quote_plus(" ".join(keywords))
-        url = f"{self._base}/empleos?q={q}"
-        if locations:
-            url += f"&l={quote_plus(locations[0])}"
-        if remote_only:
-            url += "&teletrabajo=1"
-        return url
+    def _open_page(
+        self,
+        *,
+        storage_state: str | None = None,
+        headless: bool | None = None,
+        timeout_ms: float | None = None,
+    ) -> _BrowserPageContext:
+        return _BrowserPageContext(
+            page_factory=self._page_factory,
+            headless=self._headless if headless is None else headless,
+            slow_mo=self._slow_mo,
+            timeout_ms=self._timeout if timeout_ms is None else timeout_ms,
+            storage_state=storage_state,
+        )
 
-    async def _launch(self, pw) -> Browser:
-        return await pw.chromium.launch(
+
+class _BrowserPageContext:
+    """Async context manager yielding ``(context, page)`` via Playwright or injected fake."""
+
+    def __init__(
+        self,
+        *,
+        page_factory: Callable[..., Any] | None,
+        headless: bool,
+        slow_mo: float,
+        timeout_ms: float,
+        storage_state: str | None,
+    ) -> None:
+        self._page_factory = page_factory
+        self._headless = headless
+        self._slow_mo = slow_mo
+        self._timeout_ms = timeout_ms
+        self._storage_state = storage_state
+        self._pw_cm: Any = None
+        self._browser: Browser | None = None
+        self._context: BrowserContext | None = None
+        self._custom_cm: Any = None
+
+    async def __aenter__(self) -> tuple[Any, Any]:
+        if self._page_factory is not None:
+            self._custom_cm = self._page_factory(
+                storage_state=self._storage_state,
+                headless=self._headless,
+                timeout_ms=self._timeout_ms,
+            )
+            return await self._custom_cm.__aenter__()
+
+        from playwright.async_api import async_playwright  # noqa: PLC0415
+
+        self._pw_cm = async_playwright()
+        pw = await self._pw_cm.__aenter__()
+        self._browser = await pw.chromium.launch(
             headless=self._headless,
             slow_mo=self._slow_mo,
             args=_ARGS,
         )
+        ctx_kwargs: dict[str, Any] = {
+            "viewport": {"width": 1366, "height": 768},
+            "user_agent": _UA,
+            "locale": "es-CO",
+        }
+        if self._storage_state and Path(self._storage_state).is_file():
+            ctx_kwargs["storage_state"] = self._storage_state
+        self._context = await self._browser.new_context(**ctx_kwargs)
+        page: Page = await self._context.new_page()
+        page.set_default_timeout(self._timeout_ms)
+        return self._context, page
 
-    async def _new_page(self, browser: Browser, **ctx_kwargs) -> tuple[BrowserContext, Page]:
-        ctx = await browser.new_context(
-            viewport={"width": 1366, "height": 768},
-            user_agent=_UA,
-            locale="es-CO",
-            **ctx_kwargs,
-        )
-        page = await ctx.new_page()
-        page.set_default_timeout(self._timeout)
-        return ctx, page
-
-    async def _scrape_listings(self, page: Page) -> list[JobListing]:
-        listings: list[JobListing] = []
-
+    async def __aexit__(self, exc_type, exc, tb) -> None:
+        if self._custom_cm is not None:
+            await self._custom_cm.__aexit__(exc_type, exc, tb)
+            return
         try:
-            await page.wait_for_selector(
-                "article.box_offer, .js-o-link, [data-testid='offerCard']",
-                timeout=self._timeout,
-            )
-        except Exception:
-            logger.warning("Computrabajo: job results not found on page")
-            return listings
-
-        cards = await page.query_selector_all("article.box_offer, [data-testid='offerCard']")
-        logger.debug("Computrabajo: found %d job cards", len(cards))
-
-        for card in cards[: self._max_apps]:
+            if self._context is not None:
+                await self._context.close()
+        finally:
             try:
-                # Get job URL from card before clicking
-                link = await card.query_selector("a.js-o-link, h2 a, a[href*='/oferta-de-trabajo']")
-                if not link:
-                    continue
-
-                job_href = await link.get_attribute("href")
-                if not job_href:
-                    continue
-
-                job_url = job_href if job_href.startswith("http") else f"{self._base}{job_href}"
-
-                # Open job in same page
-                await page.goto(job_url, wait_until="domcontentloaded")
-                await _pause(0.5, 1.5)
-                await self._check_captcha(page)
-
-                listing = await self._extract_detail(page)
-                if listing:
-                    listings.append(listing)
-
-                await page.go_back(wait_until="domcontentloaded")
-                await _pause(0.5, 1.0)
-
-            except CaptchaDetectedError:
-                raise
-            except Exception as exc:
-                logger.warning("Computrabajo: failed to extract card: %s", exc)
-
-        return listings
-
-    async def _extract_detail(self, page: Page) -> JobListing | None:
-        try:
-            title = (
-                await page.locator("h1.title_offer, h1[class*='title'], h1").first.inner_text()
-            ).strip()
-
-            company = (
-                await page.locator(
-                    "p.fs16.fc_base, [data-testid='company-name'], .company_name"
-                ).first.inner_text()
-            ).strip()
-
-            location = (
-                await page.locator(
-                    "li[data-testid='location'], p[data-testid='job-location'], .location"
-                ).first.inner_text()
-            ).strip()
-
-            description = (
-                await page.locator(
-                    "#description_offer, [data-testid='job-description'], .description"
-                ).first.inner_text()
-            ).strip()
-
-            salary: str | None = None
-            salary_el = page.locator("[data-testid='salary'], .salary, li.salary").first
-            if await salary_el.count() > 0:
-                raw = (await salary_el.inner_text()).strip()
-                if raw and raw.lower() not in ("salario", "salary"):
-                    salary = raw
-
-            return JobListing(
-                url=page.url,
-                title=title,
-                company=company,
-                location=location,
-                description=description,
-                salary=salary,
-                easy_apply=False,  # determined at apply() time
-                source="computrabajo",
-            )
-        except Exception as exc:
-            logger.warning("Computrabajo: could not extract job detail: %s", exc)
-            return None
-
-    async def _fill_onsite_form(self, page: Page, cv_path: str, profile_data: dict) -> bool:
-        """Fill Computrabajo's on-site quick-apply form if present."""
-        try:
-            cv_input = page.locator("input[type='file']")
-            if await cv_input.count() > 0 and Path(cv_path).exists():
-                await cv_input.set_input_files(cv_path)
-                await _pause()
-
-            submit = page.get_by_role("button", name="Enviar").first
-            if await submit.count() == 0:
-                submit = page.locator("button[type='submit']").first
-
-            if await submit.count() > 0:
-                await submit.click()
-                await _pause()
-                logger.info("Computrabajo: application submitted for %s", page.url)
-                return True
-
-        except Exception as exc:
-            logger.error("Computrabajo on-site form error: %s", exc)
-            await self._screenshot(page, "computrabajo_form_error")
-
-        return False
-
-    async def _check_captcha(self, page: Page) -> None:
-        selectors = ["iframe[src*='recaptcha']", "iframe[src*='hcaptcha']", "#captcha"]
-        for sel in selectors:
-            if await page.locator(sel).count() > 0:
-                raise CaptchaDetectedError(f"CAPTCHA detected on {page.url}")
-
-    @staticmethod
-    async def _screenshot(page: Page, name: str) -> None:
-        try:
-            shots_dir = Path("data/screenshots")
-            shots_dir.mkdir(parents=True, exist_ok=True)
-            await page.screenshot(path=str(shots_dir / f"{name}.png"))
-        except Exception:
-            pass
+                if self._browser is not None:
+                    await self._browser.close()
+            finally:
+                if self._pw_cm is not None:
+                    await self._pw_cm.__aexit__(exc_type, exc, tb)

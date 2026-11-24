@@ -1,0 +1,640 @@
+"""M3 tests: Computrabajo sanitized fixtures, form classification, verified confirmation,
+profile-isolated sessions, and observable headed-login handoff.
+"""
+
+from __future__ import annotations
+
+import asyncio
+from contextlib import asynccontextmanager
+from datetime import UTC, datetime
+from pathlib import Path
+from typing import Any
+
+import httpx
+import pytest
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from app.models.db import CVCache, Profile
+from app.plugins.base_board import JobListing
+from app.plugins.computrabajo import ComputrabajoBoard
+from app.plugins.computrabajo_parser import (
+    build_search_url,
+    parse_detail_html,
+    resolve_computrabajo_base_url,
+)
+from app.services import agent_runner, job_scorer, login_manager
+from app.services.job_scorer import JobScore
+from app.services.run_policy import RunPolicyOverrides
+from app.services.session_manager import SessionManager
+from tests.conftest import FakeLLMProvider, create_profile_row
+
+FIXTURES_DIR = Path(__file__).resolve().parent / "fixtures" / "computrabajo"
+
+
+def _fixture(name: str) -> str:
+    return (FIXTURES_DIR / name).read_text(encoding="utf-8")
+
+
+# ---------------------------------------------------------------------------
+# In-memory fake Playwright Page driven by sanitized HTML fixtures
+# ---------------------------------------------------------------------------
+
+
+class _FakeLocator:
+    def __init__(self, page: _FakePage, selector: str) -> None:
+        self._page = page
+        self._selector = selector
+
+    @property
+    def first(self) -> _FakeLocator:
+        return self
+
+    async def count(self) -> int:
+        html = self._page._html.lower()
+        sel = self._selector.lower()
+        if "btn_apply" in sel or "btn-apply" in sel:
+            return 1 if ("btn_apply" in html or "btn-apply" in html) else 0
+        if "input[type='file']" in sel:
+            return 1 if 'type="file"' in html else 0
+        if "input[type='tel']" in sel:
+            return 1 if 'type="tel"' in html else 0
+        if "button[type='submit']" in sel:
+            return 1 if ('type="submit"' in html or "<button" in html) else 0
+        return 0
+
+    async def click(self) -> None:
+        self._page.clicks.append(self._selector)
+        sel = self._selector.lower()
+        if "btn_apply" in sel or "btn-apply" in sel:
+            next_url, next_html = self._page._on_apply_click
+            self._page.url = next_url
+            self._page._html = next_html
+        elif "submit" in sel:
+            next_url, next_html = self._page._on_submit_click
+            self._page.url = next_url
+            self._page._html = next_html
+
+    async def set_input_files(self, path: str) -> None:
+        self._page.uploaded_files.append(path)
+
+    async def fill(self, value: str) -> None:
+        self._page.filled_values.append((self._selector, value))
+
+
+class _FakeContext:
+    def __init__(self) -> None:
+        self.saved_paths: list[str] = []
+
+    async def storage_state(self, *, path: str) -> None:
+        Path(path).parent.mkdir(parents=True, exist_ok=True)
+        Path(path).write_text('{"cookies": [{"name": "ct_auth", "value": "sanitized"}]}', encoding="utf-8")
+        self.saved_paths.append(path)
+
+
+class _FakePage:
+    def __init__(
+        self,
+        *,
+        routes: dict[str, tuple[str, str]],
+        on_apply_click: tuple[str, str] = ("", ""),
+        on_submit_click: tuple[str, str] = ("", ""),
+        after_login: tuple[str, str] | None = None,
+    ) -> None:
+        self._routes = routes
+        self._on_apply_click = on_apply_click
+        self._on_submit_click = on_submit_click
+        self._after_login = after_login
+        self.url = ""
+        self._html = ""
+        self.clicks: list[str] = []
+        self.uploaded_files: list[str] = []
+        self.filled_values: list[tuple[str, str]] = []
+        self.visited_urls: list[str] = []
+
+    async def goto(self, url: str, wait_until: str = "domcontentloaded") -> None:
+        self.visited_urls.append(url)
+        if url in self._routes:
+            self.url, self._html = self._routes[url]
+            return
+        for prefix, target in self._routes.items():
+            if url.startswith(prefix):
+                self.url, self._html = target
+                return
+        self.url = url
+        self._html = "<html><body>Not found</body></html>"
+
+    async def content(self) -> str:
+        return self._html
+
+    def locator(self, selector: str) -> _FakeLocator:
+        return _FakeLocator(self, selector)
+
+    async def wait_for_url(self, predicate, timeout: int = 300_000) -> None:
+        if self._after_login is not None:
+            self.url, self._html = self._after_login
+        if not predicate(self.url):
+            raise TimeoutError("Timed out waiting for post-login URL")
+
+
+def _make_page_factory(page: _FakePage, context: _FakeContext | None = None):
+    ctx = context or _FakeContext()
+
+    @asynccontextmanager
+    async def _factory(**_kwargs: Any):
+        yield ctx, page
+
+    return _factory
+
+
+async def _seed_profile(db_session: AsyncSession, name: str) -> Profile:
+    profile = await create_profile_row(
+        db_session,
+        name,
+        is_active=True,
+        preferences={
+            "keywords": ["python"],
+            "locations": ["Colombia"],
+            "remote_only": False,
+            "min_salary": None,
+            "max_applications_per_run": 1,
+            "job_types": [],
+        },
+    )
+    db_session.add(
+        CVCache(
+            profile_id=profile.id,
+            pdf_hash=f"hash-{name}",
+            parsed_json={
+                "parsed": True,
+                "skills": ["Python", "FastAPI"],
+                "languages": ["Spanish", "English"],
+                "experience_years": 5,
+                "education": ["BSc CS"],
+                "summary": "Backend engineer",
+            },
+            parsed_at=datetime.now(UTC),
+        )
+    )
+    await db_session.commit()
+    return profile
+
+
+# ---------------------------------------------------------------------------
+# 1. URL building, stable URL collection, JSON-LD parsing & failure taxonomy
+# ---------------------------------------------------------------------------
+
+
+def test_computrabajo_url_builder_maps_legacy_country_codes_and_ignores_zero_salary() -> None:
+    assert resolve_computrabajo_base_url("com.co") == "https://co.computrabajo.com"
+    assert resolve_computrabajo_base_url("com.mx") == "https://mx.computrabajo.com"
+    assert resolve_computrabajo_base_url("cl") == "https://cl.computrabajo.com"
+
+    assert (
+        build_search_url("https://co.computrabajo.com", ["Python"], ["Colombia"], False)
+        == "https://co.computrabajo.com/trabajo-de-python"
+    )
+    assert (
+        build_search_url("https://co.computrabajo.com", ["Python"], ["Bogotá"], True)
+        == "https://co.computrabajo.com/trabajo-de-python-teletrabajo"
+    )
+    assert (
+        build_search_url("https://co.computrabajo.com", ["Python"], ["Medellín"], False)
+        == "https://co.computrabajo.com/trabajo-de-python-en-medellin"
+    )
+
+    # Zero salary from JSON-LD ("A convenir") MUST remain None so deterministic filters don't falsely reject
+    zero_salary_html = _fixture("detail_ok.html").replace("6500000", "0")
+    listing = parse_detail_html(zero_salary_html, "https://co.computrabajo.com/ofertas-de-trabajo/x-001")
+    assert listing is not None
+    assert listing.salary is None
+    assert listing.extra["salary_min"] is None
+    assert listing.extra["salary_max"] is None
+
+
+async def test_m3_computrabajo_discovery_fixtures_separate_limits_and_distinguish_failures() -> None:
+    """Fixture-backed discovery collects stable URLs, parses full jobs, and distinguishes empty vs selector_changed vs blocked."""
+    results_ok = _fixture("results_ok.html")
+    detail_ok = _fixture("detail_ok.html")
+
+    requested_urls: list[str] = []
+
+    def _handler(request: httpx.Request) -> httpx.Response:
+        url = str(request.url)
+        requested_urls.append(url)
+        if url.endswith("/trabajo-de-python"):
+            return httpx.Response(200, text=results_ok)
+        if "/ofertas-de-trabajo/" in url:
+            return httpx.Response(200, text=detail_ok)
+        return httpx.Response(404)
+
+    board = ComputrabajoBoard(
+        country="com.co",
+        transport=httpx.MockTransport(_handler),
+        skip_delays=True,
+    )
+    # Discovery limit (max_results=2) is independent from submission cap
+    res = await board.discover(
+        keywords=["python"],
+        locations=["Colombia"],
+        remote_only=False,
+        max_results=2,
+    )
+    assert res.status == "ok"
+    assert res.total_fetched == 3
+    assert res.matched_count == 2
+    assert len(res.listings) == 2
+    # List tracking fragment '#lc=...' was stripped before fetching details
+    assert all("#lc=" not in item.url for item in res.listings)
+    first = res.listings[0]
+    assert first.title == "Desarrollador Python Backend"
+    assert first.company == "Acme Tech Colombia"
+    assert first.salary == "6,500,000 COP/month"
+    assert first.extra["salary_min"] == 6500000
+    assert first.extra["salary_currency"] == "COP"
+    assert first.extra["salary_period"] == "month"
+    assert first.job_type == "full-time"
+    assert first.remote is True
+    assert "FastAPI" in first.description
+
+    # Verify explicit empty vs selector_changed vs blocked vs auth_required
+    for fixture_name, expected_status in (
+        ("results_empty.html", "empty"),
+        ("results_selector_changed.html", "selector_changed"),
+        ("blocked_captcha.html", "blocked"),
+        ("session_expired.html", "auth_required"),
+    ):
+        html = _fixture(fixture_name)
+        b = ComputrabajoBoard(
+            country="com.co",
+            transport=httpx.MockTransport(lambda _req, h=html: httpx.Response(200, text=h)),
+            skip_delays=True,
+        )
+        r = await b.discover(keywords=["python"], locations=["Colombia"], remote_only=False, max_results=5)
+        assert r.status == expected_status, f"{fixture_name} expected {expected_status}, got {r.status}"
+
+
+# ---------------------------------------------------------------------------
+# 2. Certified form outcomes: confirmed / unknown / manual / blocked / expired
+# ---------------------------------------------------------------------------
+
+
+async def test_m3_computrabajo_certified_apply_outcomes_shared_by_assisted_and_automatic(
+    client: httpx.AsyncClient,
+    db_session: AsyncSession,
+    isolated_env: dict,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Gate: supported form -> verified confirmation; unverified click -> unknown;
+    unsupported questions & external ATS -> manual; CAPTCHA & expiry -> blocked.
+    """
+    profile = await _seed_profile(db_session, "m3-user")
+    cv_dir = isolated_env["profiles_dir"] / profile.name
+    cv_dir.mkdir(parents=True, exist_ok=True)
+    cv_file = cv_dir / "cv.pdf"
+    cv_file.write_bytes(b"%PDF-1.4 M3-TEST-CV")
+
+    detail_url = "https://co.computrabajo.com/ofertas-de-trabajo/oferta-python-OFFER001"
+    form_url = "https://co.computrabajo.com/ofertas-de-trabajo/aplicar/OFFER001"
+    confirm_url = "https://co.computrabajo.com/ofertas-de-trabajo/postulacion-confirmada/OFFER001"
+
+    # Case 1: Assisted flow on supported form with explicit confirmation -> confirmed
+    ok_page = _FakePage(
+        routes={detail_url: (detail_url, _fixture("detail_ok.html"))},
+        on_apply_click=(form_url, _fixture("form_supported.html")),
+        on_submit_click=(confirm_url, _fixture("confirmation_ok.html")),
+    )
+    ok_board = ComputrabajoBoard(
+        profile_name="m3-user",
+        page_factory=_make_page_factory(ok_page),
+        skip_delays=True,
+    )
+
+    job_resp = await client.post(
+        "/jobs",
+        json={
+            "profile_name": "m3-user",
+            "url": detail_url,
+            "title": "Desarrollador Python Backend",
+            "company": "Acme Tech Colombia",
+            "description": "Python FastAPI backend.",
+            "source": "computrabajo",
+        },
+    )
+    assert job_resp.status_code == 201
+    job_id = job_resp.json()["id"]
+
+    approve_resp = await client.post(
+        f"/jobs/{job_id}/approve",
+        params={"profile": "m3-user"},
+        json={"answers": {"phone": "+573001112233"}},
+    )
+    assert approve_resp.status_code == 200
+
+    monkeypatch.setattr("app.routers.jobs.resolve_board_for_source", lambda *_a, **_kw: ok_board)
+    apply_resp = await client.post(
+        f"/jobs/{job_id}/apply",
+        params={"profile": "m3-user"},
+        json={"attempt_id": approve_resp.json()["id"]},
+    )
+    assert apply_resp.status_code == 200
+    body = apply_resp.json()
+    assert body["outcome"] == "confirmed"
+    assert body["attempt"]["state"] == "confirmed"
+    assert body["attempt"]["evidence_json"]["confirmation_verified"] is True
+    assert body["attempt"]["evidence_json"]["confirmation_signal"] is not None
+    assert body["job"]["status"] == "applied"
+    assert body["job"]["application_provenance"] == "assisted_confirmed"
+    assert ok_page.uploaded_files == [str(cv_file)]
+
+    # Case 2: Submit clicked, post-submit page has NO confirmation marker -> MUST be 'unknown'
+    unverified_page = _FakePage(
+        routes={detail_url: (detail_url, _fixture("detail_ok.html"))},
+        on_apply_click=(form_url, _fixture("form_supported.html")),
+        on_submit_click=(form_url, "<html><body><h1>Gracias por tu interés</h1></body></html>"),
+    )
+    unverified_board = ComputrabajoBoard(
+        profile_name="m3-user",
+        page_factory=_make_page_factory(unverified_page),
+        skip_delays=True,
+    )
+    listing = JobListing(
+        url=detail_url,
+        title="Backend",
+        company="Acme",
+        location="Bogotá",
+        description="Python",
+        source="computrabajo",
+    )
+    unverified_res = await unverified_board.submit_application(listing, str(cv_file), {})
+    assert unverified_res.outcome == "unknown"
+    assert unverified_res.dispatched is True
+    assert unverified_res.evidence["confirmation_verified"] is False
+
+    # Case 3: Unsupported required screening questions -> manual (zero submit clicks!)
+    questions_page = _FakePage(
+        routes={detail_url: (detail_url, _fixture("detail_ok.html"))},
+        on_apply_click=(form_url, _fixture("form_unsupported_questions.html")),
+    )
+    questions_board = ComputrabajoBoard(
+        profile_name="m3-user",
+        page_factory=_make_page_factory(questions_page),
+        skip_delays=True,
+    )
+    q_res = await questions_board.submit_application(listing, str(cv_file), {})
+    assert q_res.outcome == "manual"
+    assert q_res.dispatched is False
+    assert q_res.evidence["classification"] == "manual_unsupported_questions"
+    assert len(q_res.evidence["missing_required_fields"]) == 2
+    assert not any("submit" in c for c in questions_page.clicks)
+
+    # Case 4: External ATS redirect -> manual
+    ext_page = _FakePage(
+        routes={detail_url: (detail_url, _fixture("detail_ok.html"))},
+        on_apply_click=("https://jobs.lever.co/acme/123", "<html><body>External Lever ATS</body></html>"),
+    )
+    ext_board = ComputrabajoBoard(
+        profile_name="m3-user",
+        page_factory=_make_page_factory(ext_page),
+        skip_delays=True,
+    )
+    ext_res = await ext_board.submit_application(listing, str(cv_file), {})
+    assert ext_res.outcome == "manual"
+    assert ext_res.dispatched is False
+    assert ext_res.evidence["external_host"] == "jobs.lever.co"
+
+    # Case 5: CAPTCHA blocks apply & marks profile session 'challenge'
+    captcha_page = _FakePage(
+        routes={detail_url: (detail_url, _fixture("detail_ok.html"))},
+        on_apply_click=(form_url, _fixture("blocked_captcha.html")),
+    )
+    captcha_board = ComputrabajoBoard(
+        profile_name="m3-user",
+        page_factory=_make_page_factory(captcha_page),
+        skip_delays=True,
+    )
+    cap_res = await captcha_board.submit_application(listing, str(cv_file), {})
+    assert cap_res.outcome == "blocked"
+    assert cap_res.dispatched is False
+    assert SessionManager("computrabajo", profile_name="m3-user").get_status()["auth_state"] == "challenge"
+
+    # Case 6: Session expiry redirects to login -> blocked + auth_required + session marked 'expired'
+    expired_page = _FakePage(
+        routes={detail_url: (detail_url, _fixture("detail_ok.html"))},
+        on_apply_click=(
+            "https://co.computrabajo.com/candidato/login",
+            _fixture("session_expired.html"),
+        ),
+    )
+    expired_board = ComputrabajoBoard(
+        profile_name="m3-user",
+        page_factory=_make_page_factory(expired_page),
+        skip_delays=True,
+    )
+    exp_res = await expired_board.submit_application(listing, str(cv_file), {})
+    assert exp_res.outcome == "blocked"
+    assert exp_res.dispatched is False
+    assert exp_res.evidence["auth_required"] is True
+    assert SessionManager("computrabajo", profile_name="m3-user").get_status()["auth_state"] == "expired"
+
+    # Case 7: Automatic mode uses the exact same validated ComputrabajoBoard executor
+    auto_profile = await _seed_profile(db_session, "m3-auto")
+    auto_cv = isolated_env["profiles_dir"] / auto_profile.name / "cv.pdf"
+    auto_cv.parent.mkdir(parents=True, exist_ok=True)
+    auto_cv.write_bytes(b"%PDF-1.4 AUTO-CV")
+
+    auto_detail_url = "https://co.computrabajo.com/ofertas-de-trabajo/oferta-de-trabajo-de-desarrollador-python-backend-en-bogota-OFFER001"
+    auto_page = _FakePage(
+        routes={auto_detail_url: (auto_detail_url, _fixture("detail_ok.html"))},
+        on_apply_click=(form_url, _fixture("form_supported.html")),
+        on_submit_click=(confirm_url, _fixture("confirmation_ok.html")),
+    )
+    results_ok_html = _fixture("results_ok.html")
+    detail_ok_html = _fixture("detail_ok.html")
+
+    def _auto_http(request: httpx.Request) -> httpx.Response:
+        if str(request.url).endswith("/trabajo-de-python"):
+            return httpx.Response(200, text=results_ok_html)
+        return httpx.Response(200, text=detail_ok_html)
+
+    auto_board = ComputrabajoBoard(
+        profile_name="m3-auto",
+        country="com.co",
+        transport=httpx.MockTransport(_auto_http),
+        page_factory=_make_page_factory(auto_page),
+        skip_delays=True,
+    )
+    fake_llm = FakeLLMProvider(
+        {JobScore: JobScore(score=91, reasons=["Strong match"], concerns=[], recommendation="apply")}
+    )
+    monkeypatch.setattr(job_scorer, "get_llm_provider", lambda: fake_llm)
+    monkeypatch.setattr(agent_runner, "_build_plugins", lambda *_a, **_kw: [auto_board])
+
+    await agent_runner.start_agent(
+        "m3-auto",
+        mode="automatic",
+        overrides=RunPolicyOverrides(max_applications=1, max_discovery_per_source=2),
+    )
+
+    auto_jobs = (await client.get("/jobs", params={"profile": "m3-auto"})).json()
+    applied_jobs = [j for j in auto_jobs if j["status"] == "applied"]
+    assert len(applied_jobs) == 1
+    assert applied_jobs[0]["application_provenance"] == "automatic_confirmed"
+    assert applied_jobs[0]["salary_currency"] == "COP"
+
+
+# ---------------------------------------------------------------------------
+# 3. Profile-isolated sessions, live auth check (not file age) & login handoff
+# ---------------------------------------------------------------------------
+
+
+async def test_m3_profile_isolated_sessions_live_auth_verification_and_novnc_login_handoff(
+    client: httpx.AsyncClient,
+    db_session: AsyncSession,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Sessions are isolated per (profile, board), verified independently of file age,
+    and headed login exposes observable progress + noVNC viewer URL.
+    """
+    await _seed_profile(db_session, "alice")
+    await _seed_profile(db_session, "bob")
+
+    # Simulate Docker noVNC display environment
+    monkeypatch.setenv("DISPLAY", ":99")
+
+    # Unknown profile or board -> 404
+    assert (await client.get("/agent/login/computrabajo", params={"profile": "ghost"})).status_code == 404
+    assert (await client.get("/agent/login/unknownboard", params={"profile": "alice"})).status_code == 404
+
+    # Headed login for alice verifies authenticated account DOM state and saves ONLY alice's session
+    ctx_alice = _FakeContext()
+    login_page = _FakePage(
+        routes={
+            "https://co.computrabajo.com/candidato/login": (
+                "https://co.computrabajo.com/candidato/login",
+                _fixture("session_expired.html"),
+            ),
+            "https://co.computrabajo.com/candidato/mi-cuenta": (
+                "https://co.computrabajo.com/candidato/mi-cuenta",
+                _fixture("form_supported.html"),  # contains candidate-menu authenticated marker
+            ),
+        },
+        after_login=(
+            "https://co.computrabajo.com/candidato/mi-cuenta",
+            _fixture("form_supported.html"),
+        ),
+    )
+
+    def _build_login_board(board: str, profile_name: str | None):
+        return ComputrabajoBoard(
+            profile_name=profile_name,
+            country="com.co",
+            page_factory=_make_page_factory(login_page, ctx_alice),
+            skip_delays=True,
+        )
+
+    monkeypatch.setattr(login_manager, "_build_board_for_login", _build_login_board)
+
+    login_resp = await client.post(
+        "/agent/login/computrabajo",
+        params={"profile": "alice", "wait": "true"},
+    )
+    assert login_resp.status_code == 200
+    login_body = login_resp.json()
+    assert login_body["connected"] is True
+    assert login_body["auth_state"] == "authenticated"
+    assert login_body["viewer_url"] == "http://localhost:6080/vnc.html"
+    assert login_body["viewer_mode"] == "novnc"
+    assert login_body["verified_at"] is not None
+
+    # Bob MUST remain unconnected — zero cross-profile session leakage!
+    bob_status = (
+        await client.get("/agent/login/computrabajo", params={"profile": "bob"})
+    ).json()
+    assert bob_status["connected"] is False
+    assert bob_status["auth_state"] == "unconnected"
+
+    # Even though alice's session file is <1 second old, live verification hitting login page
+    # MUST mark it 'expired' and connected=False (proving validity is NOT file age!)
+    expired_verify_page = _FakePage(
+        routes={
+            "https://co.computrabajo.com/candidato/mi-cuenta": (
+                "https://co.computrabajo.com/candidato/login",
+                _fixture("session_expired.html"),
+            )
+        }
+    )
+    monkeypatch.setattr(
+        login_manager,
+        "_build_board_for_login",
+        lambda board, prof: ComputrabajoBoard(
+            profile_name=prof,
+            country="com.co",
+            page_factory=_make_page_factory(expired_verify_page),
+            skip_delays=True,
+        ),
+    )
+
+    verify_resp = await client.post(
+        "/agent/login/computrabajo/verify",
+        params={"profile": "alice"},
+    )
+    assert verify_resp.status_code == 200
+    verify_body = verify_resp.json()
+    assert verify_body["connected"] is False
+    assert verify_body["auth_state"] == "expired"
+
+    # Verify non-blocking headed login returns in_progress=True immediately with viewer_url
+    release_login = asyncio.Event()
+
+    class _SlowLoginPage(_FakePage):
+        async def wait_for_url(self, predicate, timeout: int = 300_000) -> None:
+            await release_login.wait()
+            await super().wait_for_url(predicate, timeout=timeout)
+
+    slow_page = _SlowLoginPage(
+        routes={
+            "https://co.computrabajo.com/candidato/login": (
+                "https://co.computrabajo.com/candidato/login",
+                _fixture("session_expired.html"),
+            )
+        },
+        after_login=(
+            "https://co.computrabajo.com/candidato/mi-cuenta",
+            _fixture("form_supported.html"),
+        ),
+    )
+    monkeypatch.setattr(
+        login_manager,
+        "_build_board_for_login",
+        lambda board, prof: ComputrabajoBoard(
+            profile_name=prof,
+            country="com.co",
+            page_factory=_make_page_factory(slow_page),
+            skip_delays=True,
+        ),
+    )
+
+    nonblocking_resp = await client.post(
+        "/agent/login/computrabajo",
+        params={"profile": "bob"},
+    )
+    assert nonblocking_resp.status_code == 200
+    nb_body = nonblocking_resp.json()
+    assert nb_body["in_progress"] is True
+    assert nb_body["viewer_url"] == "http://localhost:6080/vnc.html"
+    assert nb_body["auth_state"] in ("launching", "waiting_for_login")
+
+    release_login.set()
+    task = login_manager._login_tasks.get(("bob", "computrabajo"))
+    if task is not None:
+        await task
+
+    bob_after = (await client.get("/agent/login/computrabajo", params={"profile": "bob"})).json()
+    assert bob_after["connected"] is True
+    assert bob_after["auth_state"] == "authenticated"
+
+    # Logging out bob does not delete alice's session file metadata
+    logout_resp = await client.delete("/agent/login/computrabajo", params={"profile": "bob"})
+    assert logout_resp.status_code == 200
+    assert logout_resp.json()["connected"] is False
+    assert SessionManager("computrabajo", profile_name="alice").has_storage_state() is True

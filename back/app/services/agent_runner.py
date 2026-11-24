@@ -90,9 +90,9 @@ _state: dict[str, Any] = {
     "profile": None,
 }
 
-# Module-level plugin registry so we can resolve source -> board for both
-# automatic runner execution and assisted POST /jobs/{id}/apply.
-_plugin_registry: dict[str, BaseJobBoard] = {}
+# Module-level plugin registry keyed by (profile_name, source_id) (or ("", source_id))
+# so automatic runner execution and assisted POST /jobs/{id}/apply stay profile-isolated.
+_plugin_registry: dict[tuple[str, str], BaseJobBoard] = {}
 
 
 def reset_runner_state() -> None:
@@ -136,8 +136,12 @@ def _enabled_boards(sources_override: list[str] | None = None) -> list[str]:
     return [b.strip().lower() for b in raw.split(",") if b.strip()]
 
 
-def _build_plugins(sources: list[str] | None = None) -> list[BaseJobBoard]:
-    """Instantiate board plugins matching *sources* (or enabled_boards)."""
+def _build_plugins(
+    sources: list[str] | None = None,
+    *,
+    profile_name: str | None = None,
+) -> list[BaseJobBoard]:
+    """Instantiate board plugins matching *sources* (or enabled_boards) scoped to *profile_name*."""
     boards: list[BaseJobBoard] = []
     enabled = _enabled_boards(sources)
     logger.info("Enabled boards: %s", enabled)
@@ -155,21 +159,28 @@ def _build_plugins(sources: list[str] | None = None) -> list[BaseJobBoard]:
         try:
             from app.plugins.computrabajo import ComputrabajoBoard  # noqa: PLC0415
 
-            boards.append(ComputrabajoBoard())
-            logger.debug("Computrabajo plugin loaded")
+            boards.append(ComputrabajoBoard(profile_name=profile_name))
+            logger.debug("Computrabajo plugin loaded (profile=%s)", profile_name)
         except Exception as exc:
             logger.warning("Could not load Computrabajo plugin: %s", exc)
 
     return boards
 
 
-def _build_plugins_for_run(sources: list[str]) -> list[BaseJobBoard]:
+def _build_plugins_for_run(
+    sources: list[str],
+    *,
+    profile_name: str | None = None,
+) -> list[BaseJobBoard]:
     """Build plugins respecting both custom monkeypatched ``_build_plugins()`` and source scope."""
     try:
-        plugins = _build_plugins(sources)
+        plugins = _build_plugins(sources, profile_name=profile_name)
     except TypeError:
-        # Backward compatibility with tests that monkeypatch ``_build_plugins`` as 0-arg lambda
-        plugins = _build_plugins()
+        try:
+            plugins = _build_plugins(sources)
+        except TypeError:
+            # Backward compatibility with tests that monkeypatch ``_build_plugins`` as 0-arg lambda
+            plugins = _build_plugins()
 
     if not sources:
         return plugins
@@ -180,25 +191,33 @@ def _build_plugins_for_run(sources: list[str]) -> list[BaseJobBoard]:
     return filtered if filtered else plugins
 
 
-def _register_plugins(plugins: list[BaseJobBoard]) -> None:
-    """Populate the module-level plugin registry."""
+def _register_plugins(plugins: list[BaseJobBoard], *, profile_name: str | None = None) -> None:
+    """Populate the module-level plugin registry scoped by profile."""
+    prof_key = (profile_name or "").strip()
     for plugin in plugins:
-        _plugin_registry[plugin.source_id] = plugin
+        _plugin_registry[(prof_key, plugin.source_id)] = plugin
 
 
-def resolve_board_for_source(source: str) -> BaseJobBoard | None:
-    """Resolve a board executor for *source* (used by automatic and assisted apply)."""
+def resolve_board_for_source(
+    source: str,
+    *,
+    profile_name: str | None = None,
+) -> BaseJobBoard | None:
+    """Resolve a profile-scoped board executor for *source* (used by automatic and assisted apply)."""
     key = (source or "").strip().lower()
     if not key:
         return None
-    if key in _plugin_registry:
-        return _plugin_registry[key]
+    prof_key = (profile_name or "").strip()
+    if (prof_key, key) in _plugin_registry:
+        return _plugin_registry[(prof_key, key)]
+    if ("", key) in _plugin_registry:
+        return _plugin_registry[("", key)]
     if key == "indeed":
         try:
             from app.plugins.indeed import IndeedBoard  # noqa: PLC0415
 
             board = IndeedBoard()
-            _plugin_registry[key] = board
+            _plugin_registry[(prof_key, key)] = board
             return board
         except Exception:
             return None
@@ -206,8 +225,8 @@ def resolve_board_for_source(source: str) -> BaseJobBoard | None:
         try:
             from app.plugins.computrabajo import ComputrabajoBoard  # noqa: PLC0415
 
-            board = ComputrabajoBoard()
-            _plugin_registry[key] = board
+            board = ComputrabajoBoard(profile_name=profile_name)
+            _plugin_registry[(prof_key, key)] = board
             return board
         except Exception:
             return None
@@ -565,7 +584,7 @@ async def _run_loop(
     cv_path = str(snapshot.get("cv_snapshot_path") or profiles_router._cv_path(profile_name))
     budget: dict[str, int] = {"dispatched_submissions": 0}
 
-    plugins = _build_plugins_for_run(policy.sources)
+    plugins = _build_plugins_for_run(policy.sources, profile_name=profile_name)
     if not plugins:
         msg = "No job-board plugins available for configured source scope"
         logger.warning(msg)
@@ -575,7 +594,7 @@ async def _run_loop(
         )
         return "blocked"
 
-    _register_plugins(plugins)
+    _register_plugins(plugins, profile_name=profile_name)
 
     for board in plugins:
         if _state["status"] == "stopping":
@@ -681,6 +700,7 @@ async def _process_job(
     profile_name = profile.name
 
     # Persist discovery BEFORE scoring so company, description, and metadata are retained
+    extra = job.extra if isinstance(job.extra, dict) else {}
     job_row, _ = await upsert_vacancy(
         db,
         profile_id=profile.id,
@@ -691,6 +711,10 @@ async def _process_job(
         source=job.source or "board",
         location=job.location or None,
         salary_text=job.salary,
+        salary_min=extra.get("salary_min"),
+        salary_max=extra.get("salary_max"),
+        salary_currency=extra.get("salary_currency"),
+        salary_period=extra.get("salary_period"),
         remote=job.remote,
         job_type=job.job_type,
     )
@@ -843,7 +867,11 @@ async def _process_job(
     if _automatic_claim_guard() is not None:
         return
 
-    active_board = board if board is not None else resolve_board_for_source(job.source or evaluated.source)
+    active_board = (
+        board
+        if board is not None
+        else resolve_board_for_source(job.source or evaluated.source, profile_name=profile_name)
+    )
     attempt = await create_automatic_attempt(db, evaluated, profile, run_id=run_id)
     if attempt is None:
         _state["jobs_skipped"] += 1

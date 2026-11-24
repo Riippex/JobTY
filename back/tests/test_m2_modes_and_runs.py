@@ -886,23 +886,19 @@ async def test_m2_legacy_click_true_without_confirmation_evidence_is_unknown_nev
     assert res.dispatched is True
     assert res.evidence.get("confirmation_verified") is False
 
-    # Verify IndeedBoard and ComputrabajoBoard both rely on BaseJobBoard.submit_application
-    # (neither overrides submit_application to claim unverified confirmation)
+    # Verify legacy uncertified IndeedBoard still relies on BaseJobBoard.submit_application
+    # (ComputrabajoBoard implements verified post-submit confirmation in M3, tested in test_m3_*)
     plugins_dir = Path(__file__).resolve().parents[1] / "app" / "plugins"
-    for filename, class_name in (
-        ("indeed.py", "IndeedBoard"),
-        ("computrabajo.py", "ComputrabajoBoard"),
-    ):
-        tree = ast.parse((plugins_dir / filename).read_text(encoding="utf-8"))
-        board_cls = next(
-            node for node in tree.body if isinstance(node, ast.ClassDef) and node.name == class_name
-        )
-        method_names = {
-            node.name
-            for node in board_cls.body
-            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
-        }
-        assert "submit_application" not in method_names
+    tree = ast.parse((plugins_dir / "indeed.py").read_text(encoding="utf-8"))
+    board_cls = next(
+        node for node in tree.body if isinstance(node, ast.ClassDef) and node.name == "IndeedBoard"
+    )
+    method_names = {
+        node.name
+        for node in board_cls.body
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
+    }
+    assert "submit_application" not in method_names
 
     # Verify through POST /jobs/{id}/apply: job is NOT marked 'applied', attempt persists 'unknown'
     job_resp = await client.post(
@@ -927,7 +923,7 @@ async def test_m2_legacy_click_true_without_confirmation_evidence_is_unknown_nev
 
     monkeypatch.setattr(
         "app.routers.jobs.resolve_board_for_source",
-        lambda _s: legacy_board,
+        lambda *_a, **_kw: legacy_board,
     )
     apply_resp = await client.post(
         f"/jobs/{job_id}/apply",

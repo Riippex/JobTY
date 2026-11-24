@@ -266,22 +266,70 @@ export interface Settings {
   computrabajo_country: string;
 }
 
+export type BoardAuthState =
+  | "unconnected"
+  | "launching"
+  | "waiting_for_login"
+  | "verifying"
+  | "authenticated"
+  | "expired"
+  | "challenge"
+  | "error";
+
 export interface BoardLoginStatus {
   board: string;
+  profile: string | null;
   connected: boolean;
+  auth_state: BoardAuthState;
+  has_session_file?: boolean;
+  verified_at?: string | null;
+  account_label?: string | null;
+  message?: string | null;
+  in_progress?: boolean;
+  viewer_url?: string | null;
+  viewer_mode?: "novnc" | "local_window" | string;
   expires_at: string | null;
 }
 
-export function fetchBoardLoginStatus(board: string): Promise<BoardLoginStatus> {
-  return apiFetch<BoardLoginStatus>(`/agent/login/${board}`);
+function boardLoginQuery(profileName?: string): string {
+  return profileName ? `?profile=${encodeURIComponent(profileName)}` : "";
 }
 
-export function connectBoard(board: string): Promise<{ ok: boolean; board: string }> {
-  return apiFetch<{ ok: boolean; board: string }>(`/agent/login/${board}`, { method: "POST" });
+export function fetchBoardLoginStatus(
+  board: string,
+  profileName?: string
+): Promise<BoardLoginStatus> {
+  return apiFetch<BoardLoginStatus>(`/agent/login/${board}${boardLoginQuery(profileName)}`);
 }
 
-export function disconnectBoard(board: string): Promise<{ ok: boolean; board: string }> {
-  return apiFetch<{ ok: boolean; board: string }>(`/agent/login/${board}`, { method: "DELETE" });
+export function connectBoard(
+  board: string,
+  profileName?: string
+): Promise<{ ok: boolean } & BoardLoginStatus> {
+  return apiFetch<{ ok: boolean } & BoardLoginStatus>(
+    `/agent/login/${board}${boardLoginQuery(profileName)}`,
+    { method: "POST" }
+  );
+}
+
+export function verifyBoardSession(
+  board: string,
+  profileName?: string
+): Promise<{ ok: boolean } & BoardLoginStatus> {
+  return apiFetch<{ ok: boolean } & BoardLoginStatus>(
+    `/agent/login/${board}/verify${boardLoginQuery(profileName)}`,
+    { method: "POST" }
+  );
+}
+
+export function disconnectBoard(
+  board: string,
+  profileName?: string
+): Promise<{ ok: boolean } & BoardLoginStatus> {
+  return apiFetch<{ ok: boolean } & BoardLoginStatus>(
+    `/agent/login/${board}${boardLoginQuery(profileName)}`,
+    { method: "DELETE" }
+  );
 }
 
 export function fetchSettings(): Promise<Settings> {
