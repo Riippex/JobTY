@@ -45,24 +45,69 @@ def _fixture(name: str) -> str:
 
 
 class _FakeLocator:
-    def __init__(self, page: _FakePage, selector: str) -> None:
+    def __init__(self, page: _FakePage, selector: str, *, scope_html: str | None = None, scope_prefix: str = "") -> None:
         self._page = page
         self._selector = selector
+        self._scope_html = scope_html
+        self._scope_prefix = scope_prefix
 
     @property
     def first(self) -> _FakeLocator:
         return self
 
+    def _effective_html(self) -> str:
+        return self._scope_html if self._scope_html is not None else self._page._html
+
+    def _full_selector(self) -> str:
+        return f"{self._scope_prefix} >> {self._selector}" if self._scope_prefix else self._selector
+
+    def locator(self, child_selector: str) -> _FakeLocator:
+        """Scope child locator strictly inside this matched ``<form>`` snippet."""
+        html = self._effective_html()
+        sel = self._selector.strip().lower()
+        scoped_html = ""
+        if sel.startswith("form#"):
+            fid = sel.removeprefix("form#")
+            m = re.search(rf'<form[^>]*id=["\']{re.escape(fid)}["\'][^>]*>.*?</form>', html, re.I | re.S)
+            if m:
+                scoped_html = m.group(0)
+        elif sel.startswith("form[action="):
+            m_act = re.search(r"action=['\"]([^'\"]+)['\"]", sel)
+            if m_act:
+                act = m_act.group(1)
+                m = re.search(rf'<form[^>]*action=["\']{re.escape(act)}["\'][^>]*>.*?</form>', html, re.I | re.S)
+                if m:
+                    scoped_html = m.group(0)
+        elif sel == "form":
+            m = re.search(r"<form[^>]*>.*?</form>", html, re.I | re.S)
+            if m:
+                scoped_html = m.group(0)
+        else:
+            scoped_html = html
+        return _FakeLocator(
+            self._page,
+            child_selector,
+            scope_html=scoped_html,
+            scope_prefix=self._full_selector(),
+        )
+
     async def count(self) -> int:
-        html = self._page._html.lower()
+        html = self._effective_html().lower()
         sel = self._selector.lower()
+        if sel.startswith("form#"):
+            fid = sel.removeprefix("form#")
+            return 1 if (f'id="{fid}"' in html or f"id='{fid}'" in html) else 0
+        if sel.startswith("form[action="):
+            m_act = re.search(r"action=['\"]([^'\"]+)['\"]", sel)
+            return 1 if (m_act and m_act.group(1) in html) else 0
+        if sel == "form":
+            return 1 if "<form" in html else 0
         if "btn_apply" in sel or "btn-apply" in sel:
             return 1 if ("btn_apply" in html or "btn-apply" in html) else 0
         if "input[type='file']" in sel:
             return 1 if 'type="file"' in html else 0
         if "button[type='submit']" in sel:
             return 1 if ('type="submit"' in html or "<button" in html) else 0
-        # Check [name='...'] or #id selectors
         for m in re.finditer(r"name=['\"]([^'\"]+)['\"]", sel):
             target = m.group(1)
             if f'name="{target}"' in html or f"name='{target}'" in html:
@@ -76,13 +121,16 @@ class _FakeLocator:
         return 0
 
     async def click(self) -> None:
-        self._page.clicks.append(self._selector)
+        full_sel = self._full_selector()
+        self._page.clicks.append(full_sel)
         sel = self._selector.lower()
         if "btn_apply" in sel or "btn-apply" in sel:
+            if self._page._on_apply_error is not None:
+                raise self._page._on_apply_error
             next_url, next_html = self._page._on_apply_click
             self._page.url = next_url
             self._page._html = next_html
-        elif "submit" in sel:
+        elif "submit" in sel or "button" in sel:
             next_url, next_html = self._page._on_submit_click
             self._page.url = next_url
             self._page._html = next_html
@@ -91,10 +139,10 @@ class _FakeLocator:
         self._page.uploaded_files.append(path)
 
     async def fill(self, value: str) -> None:
-        self._page.filled_values.append((self._selector, value))
+        self._page.filled_values.append((self._full_selector(), value))
 
     async def select_option(self, value: str) -> None:
-        self._page.selected_options.append((self._selector, value))
+        self._page.selected_options.append((self._full_selector(), value))
 
 
 class _FakeContext:
@@ -113,11 +161,13 @@ class _FakePage:
         *,
         routes: dict[str, tuple[str, str]],
         on_apply_click: tuple[str, str] = ("", ""),
+        on_apply_error: Exception | None = None,
         on_submit_click: tuple[str, str] = ("", ""),
         after_login: tuple[str, str] | None = None,
     ) -> None:
         self._routes = routes
         self._on_apply_click = on_apply_click
+        self._on_apply_error = on_apply_error
         self._on_submit_click = on_submit_click
         self._after_login = after_login
         self.url = ""
@@ -918,3 +968,231 @@ def test_m3_docker_compose_and_start_sh_bind_novnc_and_local_ports_to_localhost(
     start_sh = (repo_root / "back" / "start.sh").read_text(encoding="utf-8")
     assert "-localhost -listen 127.0.0.1" in start_sh
     assert "VNC_PASSWORD" in start_sh
+
+
+async def test_m3_lost_response_after_apply_click_is_unknown_and_blocks_retry(
+    client: httpx.AsyncClient,
+    db_session: AsyncSession,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """If the response is lost after clicking Aplicar (which may one-click submit), outcome MUST be unknown + dispatched=True."""
+    await _seed_profile(db_session, "lost-click-user")
+    detail_url = "https://co.computrabajo.com/ofertas-de-trabajo/oferta-python-OFFER777"
+    page = _FakePage(
+        routes={detail_url: (detail_url, _fixture("detail_ok.html"))},
+        on_apply_error=TimeoutError("Response lost after Aplicar click"),
+    )
+    board = ComputrabajoBoard(
+        profile_name="lost-click-user",
+        page_factory=_make_page_factory(page),
+        skip_delays=True,
+    )
+
+    job_id = (
+        await client.post(
+            "/jobs",
+            json={
+                "profile_name": "lost-click-user",
+                "url": detail_url,
+                "title": "Python Engineer",
+                "company": "Acme Tech Colombia",
+                "description": "Python FastAPI.",
+                "source": "computrabajo",
+            },
+        )
+    ).json()["id"]
+    attempt_id = (
+        await client.post(f"/jobs/{job_id}/approve", params={"profile": "lost-click-user"})
+    ).json()["id"]
+
+    monkeypatch.setattr("app.routers.jobs.resolve_board_for_source", lambda *_a, **_kw: board)
+    apply_resp = await client.post(
+        f"/jobs/{job_id}/apply",
+        params={"profile": "lost-click-user"},
+        json={"attempt_id": attempt_id},
+    )
+    assert apply_resp.status_code == 200
+    body = apply_resp.json()
+    assert body["outcome"] == "unknown"
+    assert body["attempt"]["state"] == "unknown"
+    assert body["job"]["status"] != "applied"
+
+    # Retrying without reconciling MUST be blocked (409) to prevent duplicate sends
+    retry_approve = await client.post(
+        f"/jobs/{job_id}/approve",
+        params={"profile": "lost-click-user"},
+    )
+    assert retry_approve.status_code == 409
+    assert "unknown" in retry_approve.json()["detail"].lower()
+
+
+async def test_m3_wrong_vacancy_receipt_and_css_hidden_confirmation_are_rejected_as_unknown(
+    isolated_env: dict,
+) -> None:
+    """Confirmation from a different vacancy OR hidden via CSS <style> rules MUST NEVER confirm."""
+    detail_url = "https://co.computrabajo.com/ofertas-de-trabajo/oferta-python-OFFER001"
+    form_url = "https://co.computrabajo.com/ofertas-de-trabajo/aplicar/OFFER001"
+    wrong_confirm_url = "https://co.computrabajo.com/ofertas-de-trabajo/postulacion-confirmada/OFFER999"
+    listing = JobListing(
+        url=detail_url,
+        title="Desarrollador Python Backend",
+        company="Acme Tech Colombia",
+        location="Bogotá",
+        description="Python",
+        source="computrabajo",
+    )
+
+    # 1. Receipt URL belongs to OFFER999 instead of OFFER001 -> MUST NOT confirm!
+    wrong_page = _FakePage(
+        routes={detail_url: (detail_url, _fixture("detail_ok.html"))},
+        on_apply_click=(form_url, _fixture("form_supported.html")),
+        on_submit_click=(wrong_confirm_url, _fixture("confirmation_ok.html")),
+    )
+    wrong_board = ComputrabajoBoard(
+        profile_name="mismatch-user",
+        page_factory=_make_page_factory(wrong_page),
+        skip_delays=True,
+    )
+    wrong_res = await wrong_board.submit_application(listing, "", {})
+    assert wrong_res.outcome == "unknown"
+    assert wrong_res.dispatched is True
+    assert wrong_res.evidence["confirmation_verified"] is False
+
+    # 2. Receipt on generic URL naming a DIFFERENT company -> MUST NOT confirm!
+    other_company_html = """<!DOCTYPE html>
+    <html><body>
+      <section data-testid="apply-confirmation">
+        <h1>¡Tu postulación ha sido enviada!</h1>
+        <p>Hemos enviado tu hoja de vida a OtraEmpresa Inexistente SAS.</p>
+      </section>
+    </body></html>
+    """
+    assert verify_submission_confirmation(
+        other_company_html,
+        "https://co.computrabajo.com/confirmacion",
+        expected_url=detail_url,
+        expected_title=listing.title,
+        expected_company=listing.company,
+    ) == (False, None)
+
+    # 3. Confirmation hidden via a CSS <style> rule -> MUST NOT confirm!
+    css_hidden_html = """<!DOCTYPE html>
+    <html>
+    <head>
+      <style>
+        .confirm-toast { display: none; }
+        #confirmed-banner { visibility: hidden; }
+      </style>
+    </head>
+    <body>
+      <section class="confirm-toast" data-testid="apply-confirmation" data-offer-id="OFFER001">
+        <h1>¡Tu postulación ha sido enviada!</h1>
+        <p>Acme Tech Colombia</p>
+      </section>
+      <p id="confirmed-banner">Te has postulado a Desarrollador Python Backend</p>
+      <main><p>Esperando respuesta del servidor...</p></main>
+    </body>
+    </html>
+    """
+    css_page = _FakePage(
+        routes={detail_url: (detail_url, _fixture("detail_ok.html"))},
+        on_apply_click=(form_url, _fixture("form_supported.html")),
+        on_submit_click=(form_url, css_hidden_html),
+    )
+    css_board = ComputrabajoBoard(
+        profile_name="css-hidden-user",
+        page_factory=_make_page_factory(css_page),
+        skip_delays=True,
+    )
+    css_res = await css_board.submit_application(listing, "", {})
+    assert css_res.outcome == "unknown"
+    assert css_res.dispatched is True
+    assert css_res.evidence["confirmation_verified"] is False
+
+
+async def test_m3_fields_and_submit_stay_scoped_to_application_form_ignoring_header_search(
+    isolated_env: dict,
+) -> None:
+    """Header search <form> submit buttons and inputs MUST NEVER be clicked or treated as apply form."""
+    detail_url = "https://co.computrabajo.com/ofertas-de-trabajo/oferta-python-OFFER001"
+    form_url = "https://co.computrabajo.com/ofertas-de-trabajo/aplicar/OFFER001"
+    confirm_url = "https://co.computrabajo.com/ofertas-de-trabajo/postulacion-confirmada/OFFER001"
+    listing = JobListing(
+        url=detail_url,
+        title="Desarrollador Python Backend",
+        company="Acme Tech Colombia",
+        location="Bogotá",
+        description="Python",
+        source="computrabajo",
+    )
+
+    # Page with a header search form BEFORE the real application form
+    page_with_header_search = """<!DOCTYPE html>
+    <html lang="es-CO">
+    <body>
+      <header>
+        <form id="header-search" action="/buscar" method="get">
+          <input type="search" name="q" required />
+          <button type="submit" id="btn-header-search">Buscar</button>
+        </form>
+      </header>
+      <main>
+        <form id="apply-form" action="/ofertas-de-trabajo/enviar/OFFER001" method="post">
+          <label for="phone">Teléfono</label>
+          <input id="phone" type="tel" name="phone" required />
+          <button type="submit" name="submit_apply">Enviar</button>
+        </form>
+      </main>
+    </body>
+    </html>
+    """
+    page = _FakePage(
+        routes={detail_url: (detail_url, _fixture("detail_ok.html"))},
+        on_apply_click=(form_url, page_with_header_search),
+        on_submit_click=(confirm_url, _fixture("confirmation_ok.html")),
+    )
+    board = ComputrabajoBoard(
+        profile_name="scoped-form-user",
+        page_factory=_make_page_factory(page),
+        skip_delays=True,
+    )
+    res = await board.submit_application(
+        listing,
+        "",
+        {},
+        answers={"phone": "+573001112233"},
+    )
+    assert res.outcome == "confirmed"
+    assert res.dispatched is True
+    # Every filled field and the submit click MUST be scoped strictly under form#apply-form!
+    assert any(sel.startswith("form#apply-form >>") and val == "+573001112233" for sel, val in page.filled_values)
+    submit_clicks = [c for c in page.clicks if "submit_apply" in c or "submit" in c]
+    assert len(submit_clicks) == 1
+    assert submit_clicks[0].startswith("form#apply-form >>")
+    assert not any("header-search" in c for c in page.clicks)
+
+    # Page with ONLY a header search form and NO apply form -> manual (NEVER clicks Buscar!)
+    search_only_html = """<!DOCTYPE html>
+    <html><body>
+      <header>
+        <form id="header-search" action="/buscar" method="get">
+          <input type="search" name="q" />
+          <button type="submit">Buscar</button>
+        </form>
+      </header>
+      <main><p>Oferta cerrada o formulario externo.</p></main>
+    </body></html>
+    """
+    search_only_page = _FakePage(
+        routes={detail_url: (detail_url, _fixture("detail_ok.html"))},
+        on_apply_click=(form_url, search_only_html),
+    )
+    search_only_board = ComputrabajoBoard(
+        profile_name="scoped-form-user",
+        page_factory=_make_page_factory(search_only_page),
+        skip_delays=True,
+    )
+    so_res = await search_only_board.submit_application(listing, "", {})
+    assert so_res.outcome == "manual"
+    assert so_res.dispatched is False
+    assert not any("submit" in c or "buscar" in c for c in search_only_page.clicks)

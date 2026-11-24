@@ -75,6 +75,45 @@ _HTTP_HEADERS = {
 }
 
 
+async def _confirm_visible_in_browser(page: Any, signal: str | None) -> bool:
+    """When running on a real Playwright Page, also verify browser-computed visibility.
+
+    Catches elements hidden by external stylesheets (``<link rel="stylesheet">``)
+    in addition to inline styles and ``<style>`` blocks checked by the HTML parser.
+    """
+    if signal is None:
+        return False
+    if signal == "apply_confirmation_testid":
+        loc = page.locator("[data-testid='apply-confirmation']").first
+        is_vis = getattr(loc, "is_visible", None)
+        if callable(is_vis):
+            return bool(await is_vis())
+        return True
+    if signal == "visible_postulated_tag":
+        loc = page.locator("[applied-offer-tag], .postulated").first
+        is_vis = getattr(loc, "is_visible", None)
+        if callable(is_vis):
+            return bool(await is_vis())
+        return True
+    if signal == "confirmation_url":
+        return True
+    get_by_text = getattr(page, "get_by_text", None)
+    if callable(get_by_text):
+        text_map = {
+            "postulacion_enviada": "postulación",
+            "te_has_postulado": "postulado",
+            "aplicacion_enviada": "aplicación",
+            "ya_estas_postulado": "postulado",
+        }
+        needle = text_map.get(signal)
+        if needle:
+            loc = get_by_text(needle, exact=False).first
+            is_vis = getattr(loc, "is_visible", None)
+            if callable(is_vis):
+                return bool(await is_vis())
+    return True
+
+
 async def _pause(low: float = 0.8, high: float = 2.5) -> None:
     await asyncio.sleep(random.uniform(low, high))
 
@@ -436,8 +475,15 @@ class ComputrabajoBoard(BaseJobBoard):
                         evidence={"board": self.source_id, "url": page.url, "auth_required": True},
                     )
 
-                # If vacancy already displays confirmed Postulado tag, never double-submit
-                already_confirmed, already_sig = verify_submission_confirmation(detail_html, page.url)
+                # If vacancy already displays confirmed Postulado tag for this vacancy, never double-submit
+                already_confirmed, already_sig = verify_submission_confirmation(
+                    detail_html,
+                    page.url,
+                    expected_url=job.url,
+                    expected_offer_id=job.source_job_id,
+                    expected_title=job.title,
+                    expected_company=job.company,
+                )
                 if already_confirmed:
                     return SubmissionResult(
                         outcome="manual",
@@ -457,6 +503,9 @@ class ComputrabajoBoard(BaseJobBoard):
                         evidence={"board": self.source_id, "url": page.url},
                     )
 
+                # Clicking Aplicar can trigger a one-click submission; if the response is lost
+                # before we inspect the next page, the attempt MUST remain 'unknown' (not retryable).
+                dispatched = True
                 await apply_btn.click()
                 await self._maybe_pause(1.0, 2.0)
 
@@ -466,9 +515,14 @@ class ComputrabajoBoard(BaseJobBoard):
                     page.url,
                     answers=answers,
                     profile_data=profile_data,
+                    expected_url=job.url,
+                    expected_offer_id=job.source_job_id,
+                    expected_title=job.title,
+                    expected_company=job.company,
                 )
 
                 if classification.kind == "blocked_captcha":
+                    dispatched = False
                     sm.mark_challenge(classification.message)
                     return SubmissionResult(
                         outcome="blocked",
@@ -477,6 +531,7 @@ class ComputrabajoBoard(BaseJobBoard):
                         evidence={"board": self.source_id, **classification.evidence},
                     )
                 if classification.kind == "blocked_auth_required":
+                    dispatched = False
                     sm.mark_expired(classification.message)
                     return SubmissionResult(
                         outcome="blocked",
@@ -486,22 +541,33 @@ class ComputrabajoBoard(BaseJobBoard):
                     )
                 if classification.kind == "already_applied":
                     # Because detail_html was NOT already applied BEFORE clicking Aplicar,
-                    # a visible confirmation appearing right after the Apply click is a
-                    # verified one-click submission!
-                    dispatched = True
+                    # a visible confirmation bound to this vacancy appearing right after
+                    # the Apply click is a verified one-click submission!
                     sig = classification.evidence.get("confirmation_signal")
-                    sm.mark_authenticated(message="Verified active session on one-click confirmed submission")
+                    if await _confirm_visible_in_browser(page, sig):
+                        sm.mark_authenticated(message="Verified active session on one-click confirmed submission")
+                        return SubmissionResult(
+                            outcome="confirmed",
+                            dispatched=True,
+                            message=f"Computrabajo one-click application confirmed ({sig})",
+                            evidence={
+                                "board": self.source_id,
+                                "url": job.url,
+                                "final_url": page.url,
+                                "confirmation_verified": True,
+                                "confirmation_signal": sig,
+                                "one_click": True,
+                            },
+                        )
                     return SubmissionResult(
-                        outcome="confirmed",
+                        outcome="unknown",
                         dispatched=True,
-                        message=f"Computrabajo one-click application confirmed ({sig})",
+                        message="Confirmation element was not visible in browser after Aplicar click — reconcile before retrying",
                         evidence={
                             "board": self.source_id,
                             "url": job.url,
                             "final_url": page.url,
-                            "confirmation_verified": True,
-                            "confirmation_signal": sig,
-                            "one_click": True,
+                            "confirmation_verified": False,
                         },
                     )
                 if classification.kind in (
@@ -509,6 +575,7 @@ class ComputrabajoBoard(BaseJobBoard):
                     "manual_unsupported_questions",
                     "manual_no_form",
                 ):
+                    dispatched = False
                     return SubmissionResult(
                         outcome="manual",
                         dispatched=False,
@@ -520,8 +587,23 @@ class ComputrabajoBoard(BaseJobBoard):
                         },
                     )
 
+                # We confirmed the first click opened a multi-step form (not yet submitted).
+                dispatched = False
+
+                form_selector = classification.form_selector or "form"
+                submit_selector = classification.submit_selector or "button[type='submit'], input[type='submit']"
+                form_root = page.locator(form_selector).first
+                if await form_root.count() == 0:
+                    return SubmissionResult(
+                        outcome="manual",
+                        dispatched=False,
+                        message=f"Application form '{form_selector}' not found on page — complete manually",
+                        evidence={"board": self.source_id, "url": page.url, "form_selector": form_selector},
+                    )
+
                 # Supported on-site quick-apply form: attach frozen CV PDF + fill EVERY resolved field
-                cv_input = page.locator("input[type='file']").first
+                # strictly inside form_root (never touching header/search forms)
+                cv_input = form_root.locator("input[type='file']").first
                 if await cv_input.count() > 0 and cv_path and Path(cv_path).is_file():
                     await cv_input.set_input_files(cv_path)
                     await self._maybe_pause(0.4, 0.9)
@@ -544,12 +626,12 @@ class ComputrabajoBoard(BaseJobBoard):
                             evidence={"board": self.source_id, "url": page.url, "field": fld.label},
                         )
 
-                    loc = page.locator(", ".join(selectors)).first
+                    loc = form_root.locator(", ".join(selectors)).first
                     if await loc.count() == 0:
                         return SubmissionResult(
                             outcome="manual",
                             dispatched=False,
-                            message=f"Approved field '{fld.label}' was not found on the form — complete manually",
+                            message=f"Approved field '{fld.label}' was not found inside application form — complete manually",
                             evidence={"board": self.source_id, "url": page.url, "field": fld.label},
                         )
                     if fld.tag == "select":
@@ -558,13 +640,18 @@ class ComputrabajoBoard(BaseJobBoard):
                         await loc.fill(fld.value)
                     await self._maybe_pause(0.2, 0.4)
 
-                submit = page.locator("button[type='submit'], input[type='submit']").first
+                submit = form_root.locator(submit_selector).first
                 if await submit.count() == 0:
                     return SubmissionResult(
                         outcome="manual",
                         dispatched=False,
-                        message="Submit button missing on Computrabajo form — complete manually",
-                        evidence={"board": self.source_id, "url": page.url},
+                        message="Submit button missing inside Computrabajo application form — complete manually",
+                        evidence={
+                            "board": self.source_id,
+                            "url": page.url,
+                            "form_selector": form_selector,
+                            "submit_selector": submit_selector,
+                        },
                     )
 
                 # Mark dispatched right as we click submit; any post-click uncertainty -> 'unknown'
@@ -575,8 +662,15 @@ class ComputrabajoBoard(BaseJobBoard):
                 post_html = await page.content()
                 post_url = page.url
 
-                verified, signal = verify_submission_confirmation(post_html, post_url)
-                if verified:
+                verified, signal = verify_submission_confirmation(
+                    post_html,
+                    post_url,
+                    expected_url=job.url,
+                    expected_offer_id=job.source_job_id,
+                    expected_title=job.title,
+                    expected_company=job.company,
+                )
+                if verified and await _confirm_visible_in_browser(page, signal):
                     sm.mark_authenticated(message="Verified active session on confirmed submission")
                     return SubmissionResult(
                         outcome="confirmed",
