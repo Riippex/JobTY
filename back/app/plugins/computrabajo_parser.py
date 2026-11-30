@@ -600,60 +600,73 @@ def _attrs_mark_hidden(
 
 
 class _VisibleConfirmationInspector(HTMLParser):
-    """Extract only visible confirmation signals, text, and vacancy identifiers."""
+    """Extract only visible confirmation signals, text, and confirmation-scoped vacancy IDs."""
 
     def __init__(self, css_hidden_selectors: list[str] | None = None) -> None:
         super().__init__()
         self._css_hidden = css_hidden_selectors or []
-        self._stack: list[tuple[str, bool]] = []
+        self._stack: list[tuple[str, bool, bool]] = []  # (tag, is_hidden, is_confirmation_scope)
         self.visible_text_chunks: list[str] = []
+        self.confirmation_text_chunks: list[str] = []
         self.has_visible_confirmation_testid = False
         self.has_visible_postulated_tag = False
-        self.observed_offer_ids: set[str] = set()
+        self.confirmation_offer_ids: set[str] = set()
         self._in_postulated_tag = False
         self._postulated_text: list[str] = []
 
     def _is_hidden(self) -> bool:
-        return any(hidden for _, hidden in self._stack)
+        return any(hidden for _, hidden, _ in self._stack)
+
+    def _in_confirmation_scope(self) -> bool:
+        return any(in_conf for _, _, in_conf in self._stack)
 
     def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
         t = tag.lower()
         attr_map = {k.lower(): v for k, v in attrs}
         node_hidden = _attrs_mark_hidden(t, attr_map, self._css_hidden)
         effectively_hidden = self._is_hidden() or node_hidden
+
+        testid = (attr_map.get("data-testid") or "").strip().lower()
+        classes = {c.strip().lower() for c in (attr_map.get("class") or "").split() if c.strip()}
+        starts_conf_scope = (
+            not effectively_hidden
+            and (
+                testid == "apply-confirmation"
+                or "apply-confirmation" in classes
+                or "postulated" in classes
+                or "applied-offer-tag" in attr_map
+            )
+        )
+        in_conf = (not effectively_hidden) and (self._in_confirmation_scope() or starts_conf_scope)
+
         if t not in _VOID_TAGS:
-            self._stack.append((t, effectively_hidden))
+            self._stack.append((t, effectively_hidden, in_conf))
 
         if not effectively_hidden:
-            testid = (attr_map.get("data-testid") or "").strip().lower()
             if testid == "apply-confirmation":
                 self.has_visible_confirmation_testid = True
-            classes = {c.strip().lower() for c in (attr_map.get("class") or "").split() if c.strip()}
             if "postulated" in classes or "applied-offer-tag" in attr_map:
                 self._in_postulated_tag = True
                 self._postulated_text = []
-            for id_attr in ("data-offer-id", "data-job-id"):
-                val = (attr_map.get(id_attr) or "").strip()
-                if val:
-                    self.observed_offer_ids.add(val)
-            if "data-id" in attr_map and (
-                "box_offer" in classes
-                or testid == "apply-confirmation"
-                or "apply-confirmation" in classes
-            ):
-                val = (attr_map.get("data-id") or "").strip()
-                if val:
-                    self.observed_offer_ids.add(val)
-            href = (attr_map.get("href") or "").strip()
-            if href:
-                href_oid = extract_offer_id(href)
-                if href_oid:
-                    self.observed_offer_ids.add(href_oid)
+            # Only collect vacancy IDs bound directly to the confirmation element/subtree
+            # (NEVER from unrelated sidebar recommendation cards)
+            if in_conf:
+                for id_attr in ("data-offer-id", "data-job-id", "data-vacancy-id", "data-id"):
+                    val = (attr_map.get(id_attr) or "").strip()
+                    if val:
+                        self.confirmation_offer_ids.add(val)
+                href = (attr_map.get("href") or "").strip()
+                if href:
+                    href_oid = extract_offer_id(href)
+                    if href_oid:
+                        self.confirmation_offer_ids.add(href_oid)
 
     def handle_data(self, data: str) -> None:
         if self._is_hidden():
             return
         self.visible_text_chunks.append(data)
+        if self._in_confirmation_scope():
+            self.confirmation_text_chunks.append(data)
         if self._in_postulated_tag:
             self._postulated_text.append(data)
 
@@ -673,6 +686,10 @@ class _VisibleConfirmationInspector(HTMLParser):
     @property
     def visible_text(self) -> str:
         return re.sub(r"\s+", " ", "".join(self.visible_text_chunks)).strip()
+
+    @property
+    def confirmation_text(self) -> str:
+        return re.sub(r"\s+", " ", "".join(self.confirmation_text_chunks)).strip()
 
 
 _SUPPORTED_FILL_INPUT_TYPES: frozenset[str] = frozenset(
@@ -1093,8 +1110,20 @@ def classify_apply_page(
     form_selector = _build_form_selector(apply_form)
     submit_selector = _build_submit_selector(submit_button)
 
-    # Validate target vacancy identity BEFORE filling or submitting the form
+    # Require POSITIVE target vacancy identity binding BEFORE filling or submitting the form
     target_id = (expected_offer_id or extract_offer_id(expected_url) or "").strip().lower()
+    exp_path = (
+        urlsplit(strip_list_tracking_fragment(expected_url)).path.rstrip("/").lower()
+        if expected_url
+        else ""
+    )
+    cur_path = (
+        urlsplit(strip_list_tracking_fragment(current_url)).path.rstrip("/").lower()
+        if current_url
+        else ""
+    )
+    same_vacancy_path = bool(exp_path and cur_path and exp_path == cur_path)
+
     if target_id:
         observed_form_ids: set[str] = {
             oid.strip().lower()
@@ -1105,7 +1134,7 @@ def classify_apply_page(
         if url_offer_id:
             observed_form_ids.add(url_offer_id)
 
-        if observed_form_ids and any(oid != target_id for oid in observed_form_ids):
+        if any(oid != target_id for oid in observed_form_ids):
             return ApplyPageClassification(
                 kind="manual_vacancy_mismatch",
                 message=(
@@ -1119,6 +1148,33 @@ def classify_apply_page(
                     "expected_offer_id": target_id,
                     "observed_offer_ids": sorted(observed_form_ids),
                 },
+            )
+        if target_id not in observed_form_ids and not same_vacancy_path:
+            return ApplyPageClassification(
+                kind="manual_vacancy_mismatch",
+                message=(
+                    f"Apply form has no verifiable vacancy ID linking it to target '{target_id}' "
+                    "— submission aborted"
+                ),
+                form_selector=form_selector,
+                submit_selector=submit_selector,
+                evidence={
+                    "url": current_url,
+                    "expected_offer_id": target_id,
+                    "observed_offer_ids": sorted(observed_form_ids),
+                },
+            )
+    elif expected_url and not same_vacancy_path:
+        action_path = (
+            urlsplit(strip_list_tracking_fragment(str(apply_form.get("action") or ""))).path.rstrip("/").lower()
+        )
+        if not action_path or action_path != exp_path:
+            return ApplyPageClassification(
+                kind="manual_vacancy_mismatch",
+                message="Apply form URL/action cannot be positively bound to target vacancy — submission aborted",
+                form_selector=form_selector,
+                submit_selector=submit_selector,
+                evidence={"url": current_url, "expected_url": expected_url},
             )
 
     answers_ci = {
@@ -1222,13 +1278,6 @@ _VISIBLE_TEXT_CONFIRMATION_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
 )
 
 
-def _normalize_match_text(value: str | None) -> str:
-    if not value:
-        return ""
-    norm = unicodedata.normalize("NFKD", value).encode("ascii", "ignore").decode("ascii")
-    return re.sub(r"\s+", " ", norm).strip().lower()
-
-
 def verify_submission_confirmation(
     html: str,
     current_url: str = "",
@@ -1238,7 +1287,12 @@ def verify_submission_confirmation(
     expected_title: str | None = None,
     expected_company: str | None = None,
 ) -> tuple[bool, str | None]:
-    """Verify explicit VISIBLE post-submit confirmation bound to the target vacancy."""
+    """Verify explicit VISIBLE post-submit confirmation positively bound to the target vacancy.
+
+    Requires strict vacancy-ID or exact target-URL binding inside the confirmation
+    URL or confirmation DOM subtree itself — NEVER matches free-text title/company
+    or unrelated recommendation cards elsewhere on the page.
+    """
     if detect_captcha(html):
         return False, None
     if detect_session_state(html, current_url) == "expired":
@@ -1275,17 +1329,22 @@ def verify_submission_confirmation(
 
     target_id = (expected_offer_id or extract_offer_id(expected_url) or "").strip().lower()
     observed_url_id = (extract_offer_id(current_url) or "").strip().lower()
-    observed_dom_ids = {oid.strip().lower() for oid in inspector.observed_offer_ids if oid.strip()}
-    visible_norm = _normalize_match_text(visible_text)
+    confirmation_dom_ids = {
+        oid.strip().lower() for oid in inspector.confirmation_offer_ids if oid.strip()
+    }
+    conf_text_lower = inspector.confirmation_text.lower()
 
     if target_id:
         if observed_url_id and observed_url_id != target_id:
             return False, None
-        if observed_dom_ids and target_id not in observed_dom_ids:
+        if confirmation_dom_ids and any(oid != target_id for oid in confirmation_dom_ids):
             return False, None
 
-    if target_id:
-        if observed_url_id == target_id or target_id in observed_dom_ids or target_id in visible_norm:
+        if (
+            observed_url_id == target_id
+            or target_id in confirmation_dom_ids
+            or (conf_text_lower and target_id in conf_text_lower)
+        ):
             return True, signal
 
     if expected_url and current_url:
@@ -1293,14 +1352,5 @@ def verify_submission_confirmation(
         cur_path = urlsplit(strip_list_tracking_fragment(current_url)).path.rstrip("/").lower()
         if exp_path and exp_path == cur_path:
             return True, signal
-
-    if not observed_url_id and not observed_dom_ids:
-        # Employer name alone is NEVER enough to prove which vacancy was confirmed.
-        # Require the specific vacancy title (and company match when known) when no offer ID is present.
-        title_norm = _normalize_match_text(expected_title)
-        company_norm = _normalize_match_text(expected_company)
-        if title_norm and len(title_norm) >= 4 and title_norm in visible_norm:
-            if not company_norm or len(company_norm) < 3 or company_norm in visible_norm:
-                return True, signal
 
     return False, None

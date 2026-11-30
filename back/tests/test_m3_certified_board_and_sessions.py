@@ -1329,3 +1329,101 @@ async def test_m3_redirect_to_other_vacancy_form_aborts_before_submit_and_compan
     assert gen_res.outcome == "unknown"
     assert gen_res.dispatched is True
     assert gen_res.evidence["confirmation_verified"] is False
+
+
+async def test_m3_form_without_vacancy_id_aborts_before_submit_and_sidebar_recommendation_cannot_confirm(
+    isolated_env: dict,
+) -> None:
+    """Forms lacking positive vacancy-ID binding MUST abort BEFORE submit;
+    a generic confirmation with target title+company in a separate recommendation MUST NOT confirm.
+    """
+    vacancy_a_url = "https://co.computrabajo.com/ofertas-de-trabajo/oferta-python-OFFER001"
+    listing_a = JobListing(
+        url=vacancy_a_url,
+        title="Desarrollador Python Backend",
+        company="Acme Tech Colombia",
+        location="Bogotá",
+        description="Python",
+        source="computrabajo",
+    )
+
+    # 1. Apply form on generic URL with generic action (NO vacancy ID linking it to OFFER001)
+    unbound_form_html = """<!DOCTYPE html>
+    <html lang="es-CO">
+    <body>
+      <main>
+        <form id="apply-form" action="/ofertas-de-trabajo/enviar" method="post">
+          <input id="phone" type="tel" name="phone" />
+          <button type="submit" name="submit_apply">Enviar</button>
+        </form>
+      </main>
+    </body>
+    </html>
+    """
+    unbound_page = _FakePage(
+        routes={vacancy_a_url: (vacancy_a_url, _fixture("detail_ok.html"))},
+        on_apply_click=("https://co.computrabajo.com/aplicar", unbound_form_html),
+        on_submit_click=(
+            "https://co.computrabajo.com/ofertas-de-trabajo/postulacion-confirmada/OFFER001",
+            _fixture("confirmation_ok.html"),
+        ),
+    )
+    unbound_board = ComputrabajoBoard(
+        profile_name="unbound-form-user",
+        page_factory=_make_page_factory(unbound_page),
+        skip_delays=True,
+    )
+    unbound_res = await unbound_board.submit_application(listing_a, "", {})
+    assert unbound_res.outcome == "manual"
+    assert unbound_res.dispatched is False
+    assert unbound_res.evidence["classification"] == "manual_vacancy_mismatch"
+    assert not any("submit" in c for c in unbound_page.clicks)
+
+    # 2. Generic confirmation page whose ONLY mention of title/company/link is in a separate recommendation aside!
+    sidebar_recommendation_receipt = """<!DOCTYPE html>
+    <html lang="es-CO">
+    <body>
+      <main>
+        <section data-testid="apply-confirmation">
+          <h1>¡Tu postulación ha sido enviada!</h1>
+          <p>Tu solicitud fue procesada correctamente.</p>
+        </section>
+      </main>
+      <aside class="recommended-jobs">
+        <h2>Otras vacantes recomendadas</h2>
+        <article class="box_offer" data-id="OFFER001">
+          <a href="/ofertas-de-trabajo/oferta-python-OFFER001">Desarrollador Python Backend</a>
+          <p>Acme Tech Colombia</p>
+        </article>
+      </aside>
+    </body>
+    </html>
+    """
+    assert verify_submission_confirmation(
+        sidebar_recommendation_receipt,
+        "https://co.computrabajo.com/confirmacion",
+        expected_url=vacancy_a_url,
+        expected_title=listing_a.title,
+        expected_company=listing_a.company,
+    ) == (False, None)
+
+    rec_page = _FakePage(
+        routes={vacancy_a_url: (vacancy_a_url, _fixture("detail_ok.html"))},
+        on_apply_click=(
+            "https://co.computrabajo.com/ofertas-de-trabajo/aplicar/OFFER001",
+            _fixture("form_supported.html"),
+        ),
+        on_submit_click=(
+            "https://co.computrabajo.com/confirmacion",
+            sidebar_recommendation_receipt,
+        ),
+    )
+    rec_board = ComputrabajoBoard(
+        profile_name="rec-receipt-user",
+        page_factory=_make_page_factory(rec_page),
+        skip_delays=True,
+    )
+    rec_res = await rec_board.submit_application(listing_a, "", {})
+    assert rec_res.outcome == "unknown"
+    assert rec_res.dispatched is True
+    assert rec_res.evidence["confirmation_verified"] is False
