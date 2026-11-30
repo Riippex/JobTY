@@ -32,8 +32,20 @@ async def get_db() -> AsyncSession:  # type: ignore[return]
         yield session
 
 
+def _ensure_sqlite_parent_dir(target_engine) -> None:
+    """Create the parent directory for on-disk SQLite URLs before opening the DB."""
+    if target_engine.url.get_backend_name() != "sqlite":
+        return
+    db_path = target_engine.url.database
+    if not db_path or db_path == ":memory:" or db_path.startswith("file:"):
+        return
+    Path(db_path).expanduser().parent.mkdir(parents=True, exist_ok=True)
+
+
 async def init_db() -> None:
-    """Create all tables and ensure required directories exist."""
+    """Create all tables, ensure required directories exist, migrate, and reconcile."""
+    _ensure_sqlite_parent_dir(engine)
+
     # Ensure data/profiles directory exists for CV storage
     profiles_dir = Path("data/profiles")
     profiles_dir.mkdir(parents=True, exist_ok=True)

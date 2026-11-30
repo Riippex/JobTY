@@ -6,9 +6,9 @@ import {
 export type { AgentRunStatus };
 
 export const API_URL =
-  process.env.NEXT_PUBLIC_API_URL ?? "http://localhost:8000";
+  process.env.NEXT_PUBLIC_API_URL?.trim() || "http://localhost:8000";
 export const WS_URL =
-  process.env.NEXT_PUBLIC_WS_URL ?? "ws://localhost:8000";
+  process.env.NEXT_PUBLIC_WS_URL?.trim() || API_URL;
 
 export function buildWebSocketUrl(baseUrl: string = WS_URL): string {
   return normalizeWebSocketUrl(baseUrl);

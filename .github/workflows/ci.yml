@@ -17,10 +17,12 @@ jobs:
         with:
           python-version: "3.11"
           cache: pip
-          cache-dependency-path: back/requirements-test.txt
+          cache-dependency-path: |
+            back/requirements-core.txt
+            back/requirements-test.txt
 
       - name: Install ruff
-        run: pip install ruff
+        run: pip install ruff==0.17.6
 
       - name: Lint
         run: ruff check back/app/ back/tests/
@@ -35,7 +37,9 @@ jobs:
         with:
           python-version: "3.11"
           cache: pip
-          cache-dependency-path: back/requirements-test.txt
+          cache-dependency-path: |
+            back/requirements-core.txt
+            back/requirements-test.txt
 
       - name: Install test dependencies
         run: pip install -r back/requirements-test.txt
