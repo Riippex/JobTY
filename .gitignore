@@ -3,19 +3,41 @@
 .env.*
 !.env.example
 
-# Claude Code (dev tooling — not part of the project)
+# AI agent tooling (dev only — not part of the project)
 CLAUDE.md
 **/CLAUDE.md
+AGENTS.md
+**/AGENTS.md
 .claude/*
 !.claude/.gitkeep
+.codex/*
+!.codex/.gitkeep
+.antigravity/*
+!.antigravity/.gitkeep
+.agents/*
+!.agents/.gitkeep
 
 # OS
 .DS_Store
 Thumbs.db
 
+# Python bytecode & test caches
+__pycache__/
+*.py[cod]
+.pytest_cache/
+
 # misc
 *.pem
 
-# Internal docs
-docs/internal/
+# Data — user-specific, never commit
+*.db
+*.db-shm
+*.db-wal
+back/data/
 
+# Internal docs (keep the implementation plan reviewable)
+docs/internal/*
+!docs/internal/plan_jobty.md
+
+# Graphify
+graphify-out

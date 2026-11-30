@@ -1,0 +1,10 @@
+.env*
+.venv/
+data/
+*.db
+*.db-*
+*.sqlite*
+*.pre_*.bak
+**/__pycache__/
+.pytest_cache/
+.ruff_cache/
