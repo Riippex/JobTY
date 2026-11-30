@@ -1331,6 +1331,29 @@ async def test_m3_redirect_to_other_vacancy_form_aborts_before_submit_and_compan
     assert gen_res.evidence["confirmation_verified"] is False
 
 
+@pytest.mark.parametrize("redirect_path", ["/candidato/oferta", "/ofertas-de-trabajo/oferta-python-OFFER002"])
+async def test_m3_unverified_detail_redirect_never_clicks_apply(redirect_path: str) -> None:
+    base = "https://co.computrabajo.com"
+    target_url = f"{base}/ofertas-de-trabajo/oferta-python-OFFER001"
+    page = _FakePage(routes={target_url: (f"{base}{redirect_path}", _fixture("detail_ok.html"))})
+    board = ComputrabajoBoard(country="co", page_factory=_make_page_factory(page), skip_delays=True)
+    job = JobListing(
+        url=target_url,
+        title="Backend developer",
+        company="Fixture employer",
+        location="Bogota",
+        description="Sanitized listing",
+        source="computrabajo",
+    )
+
+    result = await board.submit_application(job, "", {})
+
+    assert result.outcome == "manual"
+    assert not result.dispatched
+    assert result.evidence["expected_offer_id"] == "offer001"
+    assert page.clicks == []
+
+
 async def test_m3_form_without_vacancy_id_aborts_before_submit_and_sidebar_recommendation_cannot_confirm(
     isolated_env: dict,
 ) -> None:

@@ -30,6 +30,7 @@ from collections.abc import Callable
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
+from urllib.parse import SplitResult, urlsplit
 
 import httpx
 
@@ -117,6 +118,16 @@ async def _confirm_visible_in_browser(page: Any, signal: str | None) -> bool:
 
 async def _pause(low: float = 0.8, high: float = 2.5) -> None:
     await asyncio.sleep(random.uniform(low, high))
+
+
+def _matches_board_origin(url: SplitResult, board_host: str | None) -> bool:
+    return (
+        url.scheme == "https"
+        and url.hostname == board_host
+        and url.port in (None, 443)
+        and url.username is None
+        and url.password is None
+    )
 
 
 class ComputrabajoBoard(BaseJobBoard):
@@ -453,6 +464,17 @@ class ComputrabajoBoard(BaseJobBoard):
         dispatched = False
 
         try:
+            board_host = urlsplit(self._base).hostname
+            job_url = urlsplit(job.url)
+            target_offer_id = (job.source_job_id or extract_offer_id(job.url) or "").strip().lower()
+            if not _matches_board_origin(job_url, board_host) or not target_offer_id:
+                return SubmissionResult(
+                    outcome="manual",
+                    dispatched=False,
+                    message="Vacancy URL does not identify a verifiable offer on the configured Computrabajo site",
+                    evidence={"board": self.source_id, "url": job.url},
+                )
+
             async with self._open_page(storage_state=storage_state) as (_, page):
                 await page.goto(job.url, wait_until="domcontentloaded")
                 await self._maybe_pause(0.5, 1.2)
@@ -477,21 +499,21 @@ class ComputrabajoBoard(BaseJobBoard):
                     )
 
                 # Verify detail page actually belongs to the target vacancy before clicking Aplicar
-                target_offer_id = (job.source_job_id or extract_offer_id(job.url) or "").strip().lower()
+                detail_url = urlsplit(page.url)
                 detail_offer_id = (extract_offer_id(page.url) or "").strip().lower()
-                if target_offer_id and detail_offer_id and detail_offer_id != target_offer_id:
+                if not _matches_board_origin(detail_url, board_host) or detail_offer_id != target_offer_id:
                     return SubmissionResult(
                         outcome="manual",
                         dispatched=False,
                         message=(
-                            f"Vacancy URL redirected to a different offer ({detail_offer_id}) "
-                            f"than target ({target_offer_id}) — review manually"
+                            f"Vacancy page could not be verified as target '{target_offer_id}' "
+                            "on the configured Computrabajo site — review manually"
                         ),
                         evidence={
                             "board": self.source_id,
                             "url": page.url,
                             "expected_offer_id": target_offer_id,
-                            "observed_offer_id": detail_offer_id,
+                            "observed_offer_id": detail_offer_id or None,
                         },
                     )
 
