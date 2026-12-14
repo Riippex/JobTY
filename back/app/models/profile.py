@@ -104,7 +104,7 @@ class TargetRole(BaseModel):
 class JobPreferences(BaseModel):
     keywords: list[str] = Field(default_factory=list)
     target_roles: list[TargetRole] = Field(default_factory=list)
-    search_languages: list[str] = Field(default_factory=list)
+    search_languages: list[str] | None = None
     locations: list[str] = Field(default_factory=list)
     remote_only: bool = False
     min_salary: int | None = None
@@ -115,9 +115,11 @@ class JobPreferences(BaseModel):
 
     @field_validator("search_languages", mode="before")
     @classmethod
-    def _normalize_search_languages(cls, value: object) -> list[str]:
+    def _normalize_search_languages(cls, value: object) -> list[str] | None:
+        if value is None:
+            return None
         if not isinstance(value, list):
-            return []
+            return None
         return normalize_language_list([str(item) for item in value if item is not None])
 
 

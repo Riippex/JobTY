@@ -60,7 +60,7 @@ export type SalaryPeriod = "year" | "month" | "hour";
 export interface Preferences {
   keywords: string[];
   target_roles?: TargetRole[];
-  search_languages?: string[];
+  search_languages?: string[] | null;
   locations: string[];
   remote_only: boolean;
   min_salary: number | null;

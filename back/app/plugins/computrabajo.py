@@ -359,18 +359,25 @@ class ComputrabajoBoard(BaseJobBoard):
                         continue
 
                     if resp.status_code == 429:
-                        query_failure_kinds.append("rate_limited")
-                        query_errors.append("Computrabajo returned HTTP 429 rate limit")
                         ra = resp.headers.get("Retry-After")
                         if ra and ra.isdigit():
                             retry_after_seconds = int(ra)
-                        break
-                    if resp.status_code in (401, 403):
-                        query_failure_kinds.append("blocked")
-                        query_errors.append(
-                            f"Computrabajo blocked search request (HTTP {resp.status_code})"
+                        return DiscoveryResult(
+                            source=self.source_id,
+                            status="rate_limited",
+                            fetched_at=now_iso,
+                            queries_run=queries_run,
+                            message="Computrabajo returned HTTP 429 rate limit",
+                            retry_after_seconds=retry_after_seconds,
                         )
-                        break
+                    if resp.status_code in (401, 403):
+                        return DiscoveryResult(
+                            source=self.source_id,
+                            status="blocked",
+                            fetched_at=now_iso,
+                            queries_run=queries_run,
+                            message=f"Computrabajo blocked search request (HTTP {resp.status_code})",
+                        )
                     if resp.status_code >= 400:
                         query_failure_kinds.append("network_error")
                         query_errors.append(
@@ -382,11 +389,18 @@ class ComputrabajoBoard(BaseJobBoard):
                     if parsed_search.status == "empty":
                         continue
                     if parsed_search.status != "ok":
+                        if parsed_search.status in ("blocked", "rate_limited"):
+                            return DiscoveryResult(
+                                source=self.source_id,
+                                status=parsed_search.status,
+                                fetched_at=now_iso,
+                                queries_run=queries_run,
+                                message=parsed_search.message,
+                                retry_after_seconds=retry_after_seconds,
+                            )
                         query_failure_kinds.append(parsed_search.status)
                         if parsed_search.message:
                             query_errors.append(parsed_search.message)
-                        if parsed_search.status in ("blocked", "rate_limited"):
-                            break
                         continue
 
                     if parsed_search.urls:
@@ -455,11 +469,11 @@ class ComputrabajoBoard(BaseJobBoard):
                             ra = d_resp.headers.get("Retry-After")
                             if ra and ra.isdigit():
                                 retry_after_seconds = int(ra)
-                            continue
+                            break
                         if d_resp.status_code in (401, 403):
                             detail_failure_kinds.append("blocked")
                             detail_errors.append(f"{job_url}: HTTP {d_resp.status_code} blocked")
-                            continue
+                            break
                         if d_resp.status_code >= 400:
                             detail_failure_kinds.append("network_error")
                             detail_errors.append(f"{job_url}: HTTP {d_resp.status_code}")

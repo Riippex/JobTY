@@ -187,7 +187,7 @@ async def test_bilingual_cv_suggestions_do_not_mutate_saved_preferences_and_manu
     # Discarding suggestions (not calling PATCH) leaves persisted preferences untouched
     saved_after_suggest = (await client.get("/profiles/bilingual-dev")).json()
     assert saved_after_suggest["preferences"]["target_roles"] == []
-    assert saved_after_suggest["preferences"]["search_languages"] == []
+    assert saved_after_suggest["preferences"]["search_languages"] is None
     assert saved_after_suggest["preferences"]["keywords"] == ["Python"]
 
     # If the LLM fails, suggestions fail cleanly AND manual role creation still works
@@ -325,6 +325,23 @@ def test_query_planner_handles_multiple_roles_language_disable_and_dedupe() -> N
         "https://co.computrabajo.com/trabajo-de-desarrollador-backend-python-en-bogota",
     ]
 
+    # Removing the last enabled language (explicit []) produces ZERO queries — never reactivates all languages
+    prefs_none_enabled = prefs.model_copy(update={"search_languages": []})
+    terms_none, has_roles_none = resolve_search_terms(prefs_none_enabled)
+    assert has_roles_none is True
+    assert terms_none == []
+
+    # Never configured languages (None) still uses all approved variants
+    prefs_unconfigured = prefs.model_copy(update={"search_languages": None})
+    terms_unconfigured, has_roles_unconfigured = resolve_search_terms(prefs_unconfigured)
+    assert has_roles_unconfigured is True
+    assert set(terms_unconfigured) == {
+        "Ingeniero de IA",
+        "AI Engineer",
+        "Desarrollador Backend Python",
+        "Python Backend Developer",
+    }
+
     # Remote-only uses -teletrabajo and deduplicates repeated queries differing only by case/accents
     deduped_urls = build_search_urls(
         "https://co.computrabajo.com",
@@ -345,22 +362,33 @@ def test_title_relevance_filter_normalizes_formatting_and_rejects_off_target() -
         "AI Engineer",
         "Desarrollador Backend Python",
         "Python Backend Developer",
+        "Desarrollador Python",
     ]
 
     # Valid formatting, case, accents, punctuation, gender, and abbreviation variations
     assert matches_target_role_title("INGENIERO DE IA - REMOTO", approved) is True
     assert matches_target_role_title("Ingeniera de Inteligencia Artificial", approved) is True
+    assert matches_target_role_title("Especialista en IA Generativa", approved) is True
     assert matches_target_role_title("AI / ML Engineer (Senior)", approved) is True
     assert matches_target_role_title("Desarrollador/a Backend - Python", approved) is True
     assert matches_target_role_title("Python Backend Developer (Remote)", approved) is True
     assert matches_target_role_title("Desarrollador Python Senior", approved) is True
+    assert matches_target_role_title("Backend Python Senior", approved) is True
 
-    # Clearly off-target titles (including traps containing "ia"/"ai" substrings!)
+    # Clearly off-target titles (including topic-adjacent non-engineering roles & substring traps!)
+    assert matches_target_role_title("Asesor para cursos de Python", approved) is False
+    assert matches_target_role_title("Asesor de ventas de soluciones IA", approved) is False
+    assert matches_target_role_title("Instructor de Python", approved) is False
+    assert matches_target_role_title("Reclutador IT - Ingeniero de IA", approved) is False
+    assert matches_target_role_title("Soluciones IA", approved) is False
     assert matches_target_role_title("Asesor de Call Center", approved) is False
     assert matches_target_role_title("Auxiliar Contable y Financiera", approved) is False
     assert matches_target_role_title("Ejecutivo Comercial Inmobiliaria", approved) is False
     assert matches_target_role_title("Retail Sales Representative", approved) is False
     assert matches_target_role_title("Ingeniero Civil Residente", approved) is False
+
+    # A profile explicitly targeting commercial roles still matches commercial titles
+    assert matches_target_role_title("Asesor Comercial de Soluciones IA", ["Asesor Comercial"]) is True
 
 
 @pytest.mark.asyncio
@@ -402,6 +430,77 @@ async def test_computrabajo_empty_targeted_search_never_falls_back_to_general_se
     )
     assert empty_kw_res.status == "empty"
     assert requested_urls == []
+
+
+@pytest.mark.asyncio
+async def test_computrabajo_429_stops_all_further_requests_immediately() -> None:
+    """After HTTP 429 on a later search query or detail page, Computrabajo makes ZERO further HTTP requests."""
+    requested_urls: list[str] = []
+
+    def _search_429_handler(request: httpx.Request) -> httpx.Response:
+        url = str(request.url)
+        requested_urls.append(url)
+        if "ingeniero-de-ia" in url:
+            return httpx.Response(
+                200,
+                text=_search_results_html(
+                    [
+                        ("/ofertas-de-trabajo/oferta-de-trabajo-de-ia-AAAA111122223333", "Ingeniero de IA"),
+                        ("/ofertas-de-trabajo/oferta-de-trabajo-de-ia-BBBB444455556666", "AI Engineer"),
+                    ]
+                ),
+            )
+        if "ai-engineer" in url:
+            return httpx.Response(429, headers={"Retry-After": "45"}, text="Too Many Requests")
+        return httpx.Response(200, text=_fixture("results_ok.html"))
+
+    board = ComputrabajoBoard(
+        country="com.co",
+        transport=httpx.MockTransport(_search_429_handler),
+        skip_delays=True,
+    )
+    res = await board.discover(
+        keywords=["Ingeniero de IA", "AI Engineer", "Desarrollador Backend Python"],
+        locations=["Bogotá"],
+        remote_only=False,
+        max_results=10,
+    )
+
+    assert res.status == "rate_limited"
+    assert res.retry_after_seconds == 45
+    assert res.listings == []
+    # Stopped immediately after query 2 returned 429: no query 3 AND no detail fetches!
+    assert requested_urls == [
+        "https://co.computrabajo.com/trabajo-de-ingeniero-de-ia-en-bogota",
+        "https://co.computrabajo.com/trabajo-de-ai-engineer-en-bogota",
+    ]
+    assert not any("/ofertas-de-trabajo/" in u for u in requested_urls)
+
+    # Also verify HTTP 429 during detail fetching stops remaining detail requests immediately
+    detail_requests: list[str] = []
+
+    def _detail_429_handler(request: httpx.Request) -> httpx.Response:
+        url = str(request.url)
+        detail_requests.append(url)
+        if "/trabajo-de-python" in url:
+            return httpx.Response(200, text=_fixture("results_ok.html"))
+        return httpx.Response(429, headers={"Retry-After": "30"}, text="Too Many Requests")
+
+    detail_board = ComputrabajoBoard(
+        country="com.co",
+        transport=httpx.MockTransport(_detail_429_handler),
+        skip_delays=True,
+    )
+    detail_res = await detail_board.discover(
+        keywords=["python"],
+        locations=["Colombia"],
+        remote_only=False,
+        max_results=3,
+    )
+    assert detail_res.status == "rate_limited"
+    assert detail_res.retry_after_seconds == 30
+    # 1 search request + ONLY 1 detail request (did NOT fetch details #2 and #3 after 429!)
+    assert len(detail_requests) == 2
 
 
 # ---------------------------------------------------------------------------
@@ -627,6 +726,20 @@ async def test_shared_runner_searches_both_roles_deduplicates_filters_off_target
     ]
     assert not any("ai-engineer" in u or "python-backend-developer" in u for u in requested_search_urls)
     assert not any("Call Center" in prompt for prompt, _ in fake_llm.calls)
+
+    # Removing the last active language (explicit []) must execute ZERO queries (never reactivate ES/EN)
+    disabled_all_prefs = dict(profile.preferences)
+    disabled_all_prefs["search_languages"] = []
+    profile.preferences = disabled_all_prefs
+    await db_session.commit()
+
+    requested_search_urls.clear()
+    await agent_runner.start_agent(
+        "target-roles-runner",
+        mode="assisted",
+        overrides=RunPolicyOverrides(sources=["computrabajo"], max_discovery_per_source=10),
+    )
+    assert requested_search_urls == []
 
 
 @pytest.mark.asyncio

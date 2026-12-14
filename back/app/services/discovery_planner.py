@@ -165,6 +165,211 @@ _ROLE_STOPWORDS: frozenset[str] = frozenset(
     }
 )
 
+_CONFLICTING_ROLE_FAMILIES: dict[str, frozenset[str]] = {
+    "sales_commercial": frozenset(
+        {
+            "asesor",
+            "advisor",
+            "vendedor",
+            "venta",
+            "ventas",
+            "sales",
+            "comercial",
+            "commercial",
+            "ejecutivo",
+            "executive",
+            "representante",
+            "representative",
+            "account",
+            "telemercadeo",
+            "telemarketing",
+            "call",
+            "center",
+            "bpo",
+            "preventa",
+            "presales",
+            "promotor",
+            "impulsador",
+            "mercaderista",
+            "closer",
+            "captador",
+            "bdr",
+            "sdr",
+        }
+    ),
+    "teaching_training": frozenset(
+        {
+            "profesor",
+            "docente",
+            "instructor",
+            "tutor",
+            "maestro",
+            "teacher",
+            "entrenador",
+            "trainer",
+            "capacitador",
+            "facilitador",
+            "formador",
+            "curso",
+            "cursos",
+            "academia",
+            "academico",
+            "colegio",
+            "universidad",
+            "clase",
+            "clases",
+        }
+    ),
+    "recruiting_hr": frozenset(
+        {
+            "reclutador",
+            "recruiter",
+            "recruiting",
+            "seleccion",
+            "talento",
+            "rrhh",
+            "hr",
+            "nomina",
+            "payroll",
+        }
+    ),
+    "admin_clerical": frozenset(
+        {
+            "auxiliar",
+            "asistente",
+            "assistant",
+            "secretario",
+            "recepcionista",
+            "administrativo",
+            "contable",
+            "contador",
+            "facturacion",
+            "cartera",
+            "bodega",
+            "logistica",
+            "conductor",
+            "mensajero",
+            "operario",
+            "operador",
+            "mesero",
+            "cocina",
+            "cajero",
+        }
+    ),
+    "support_helpdesk": frozenset(
+        {
+            "soporte",
+            "helpdesk",
+            "mesa",
+            "servicio",
+            "atencion",
+            "cliente",
+            "clientes",
+            "customer",
+        }
+    ),
+    "marketing_content": frozenset(
+        {
+            "marketing",
+            "mercadeo",
+            "community",
+            "contenido",
+            "content",
+            "copywriter",
+            "redactor",
+            "creador",
+            "seo",
+            "sem",
+            "pauta",
+            "trafficker",
+            "publicidad",
+        }
+    ),
+}
+
+_CORE_ROLE_FAMILIES: dict[str, frozenset[str]] = {
+    "engineering": frozenset(
+        {
+            "ingeniero",
+            "engineer",
+            "engineering",
+            "ingenieria",
+            "desarrollador",
+            "developer",
+            "dev",
+            "programador",
+            "programmer",
+            "arquitecto",
+            "architect",
+            "backend",
+            "frontend",
+            "fullstack",
+            "devops",
+            "sre",
+            "software",
+            "sistemas",
+            "systems",
+            "web",
+            "mobile",
+            "movil",
+            "coder",
+        }
+    ),
+    "specialist_lead": frozenset(
+        {
+            "especialista",
+            "specialist",
+            "lider",
+            "leader",
+            "consultor",
+            "consultant",
+            "tecnico",
+            "technician",
+            "analista",
+            "analyst",
+            "cientifico",
+            "scientist",
+            "investigador",
+            "researcher",
+        }
+    ),
+    "design": frozenset({"disenador", "designer", "ux", "ui"}),
+    "qa": frozenset({"qa", "tester", "testing", "calidad", "automatizador"}),
+    "management": frozenset(
+        {
+            "manager",
+            "gerente",
+            "director",
+            "jefe",
+            "coordinador",
+            "coordinator",
+            "product",
+            "scrum",
+            "project",
+            "proyecto",
+        }
+    ),
+}
+
+_ALL_ROLE_FAMILIES: dict[str, frozenset[str]] = {
+    **_CORE_ROLE_FAMILIES,
+    **_CONFLICTING_ROLE_FAMILIES,
+}
+
+_COMPATIBLE_ROLE_FAMILIES: dict[str, frozenset[str]] = {
+    "engineering": frozenset({"engineering", "specialist_lead", "qa"}),
+    "specialist_lead": frozenset({"specialist_lead", "engineering"}),
+    "design": frozenset({"design", "specialist_lead"}),
+    "qa": frozenset({"qa", "engineering", "specialist_lead"}),
+    "management": frozenset({"management"}),
+    "sales_commercial": frozenset({"sales_commercial"}),
+    "teaching_training": frozenset({"teaching_training"}),
+    "recruiting_hr": frozenset({"recruiting_hr"}),
+    "admin_clerical": frozenset({"admin_clerical"}),
+    "support_helpdesk": frozenset({"support_helpdesk"}),
+    "marketing_content": frozenset({"marketing_content"}),
+}
+
 _GENERIC_ROLE_HEADS: frozenset[str] = frozenset(
     {
         "ingeniero",
@@ -212,6 +417,17 @@ _GENERIC_ROLE_HEADS: frozenset[str] = frozenset(
         "software",
         "sistemas",
         "systems",
+        "vendedor",
+        "profesor",
+        "docente",
+        "instructor",
+        "tutor",
+        "maestro",
+        "teacher",
+        "reclutador",
+        "recruiter",
+        "secretario",
+        "contador",
     }
 )
 
@@ -231,6 +447,14 @@ _GENDER_NORMALIZATION: dict[str, str] = {
     "operadora": "operador",
     "directora": "director",
     "jefa": "jefe",
+    "vendedora": "vendedor",
+    "profesora": "profesor",
+    "instructora": "instructor",
+    "tutora": "tutor",
+    "maestra": "maestro",
+    "reclutadora": "reclutador",
+    "secretaria": "secretario",
+    "contadora": "contador",
 }
 
 _TOKEN_EQUIVALENCES: dict[str, tuple[str, ...]] = {
@@ -318,13 +542,17 @@ def _coerce_preferences(preferences: dict[str, Any] | JobPreferences | None) -> 
     try:
         return JobPreferences.model_validate(preferences)
     except Exception:
+        raw_langs = preferences.get("search_languages")
+        coerced_langs = (
+            normalize_language_list([str(lang) for lang in raw_langs if lang])
+            if isinstance(raw_langs, list)
+            else None
+        )
         return JobPreferences(
             keywords=[str(k) for k in preferences.get("keywords", []) if k],
             locations=[str(loc) for loc in preferences.get("locations", []) if loc],
             remote_only=bool(preferences.get("remote_only", False)),
-            search_languages=normalize_language_list(
-                [str(lang) for lang in preferences.get("search_languages", []) if lang]
-            ),
+            search_languages=coerced_langs,
         )
 
 
@@ -334,32 +562,22 @@ def resolve_search_terms(
     """Resolve active search terms from saved target roles + languages, or legacy keywords.
 
     Returns ``(terms, has_target_roles)``.
-    When ``target_roles`` are configured, queries are interleaved across roles
-    per enabled search language so secondary roles are never starved by caps.
-    Disabling a language excludes its variants from the returned list.
+    Distinguishes three ``search_languages`` states when ``target_roles`` exist:
+      - ``None`` (never configured): include all approved variants across roles.
+      - ``[]`` (explicitly disabled all languages): return ``([], True)`` — never
+        silently reactivate disabled languages.
+      - Non-empty list: filter strictly to enabled languages (round-robin across
+        roles so secondary roles are never starved by caps).
     When ``target_roles`` is empty, falls back to legacy ``keywords``.
     """
     prefs = _coerce_preferences(preferences)
     if not prefs.target_roles:
         return _dedupe_normalized_terms(list(prefs.keywords)), False
 
-    active_langs = normalize_language_list(prefs.search_languages)
     ordered_terms: list[str] = []
 
-    if active_langs:
-        # Round-robin by language across all roles so every saved role is searched
-        for lang in active_langs:
-            for role in prefs.target_roles:
-                if role.variants:
-                    variant = role.variants.get(lang)
-                    if variant:
-                        ordered_terms.append(variant)
-        # Include language-agnostic manual roles (no variants map) once
-        for role in prefs.target_roles:
-            if not role.variants and role.title:
-                ordered_terms.append(role.title)
-    else:
-        # No language filter configured: interleave across roles using all approved variants
+    if prefs.search_languages is None:
+        # Never configured languages: interleave across roles using all approved variants
         max_variants_per_role = max((len(r.variants) for r in prefs.target_roles), default=0)
         for idx in range(max_variants_per_role):
             for role in prefs.target_roles:
@@ -369,6 +587,24 @@ def resolve_search_terms(
         for role in prefs.target_roles:
             if role.title:
                 ordered_terms.append(role.title)
+        return _dedupe_normalized_terms(ordered_terms), True
+
+    active_langs = normalize_language_list(prefs.search_languages)
+    if not active_langs:
+        # User explicitly disabled all search languages
+        return [], True
+
+    # Round-robin by enabled language across all roles so every saved role is searched
+    for lang in active_langs:
+        for role in prefs.target_roles:
+            if role.variants:
+                variant = role.variants.get(lang)
+                if variant:
+                    ordered_terms.append(variant)
+    # Include language-agnostic manual roles (no variants map) once
+    for role in prefs.target_roles:
+        if not role.variants and role.title:
+            ordered_terms.append(role.title)
 
     return _dedupe_normalized_terms(ordered_terms), True
 
@@ -411,13 +647,44 @@ def _domain_token_matches(domain_tok: str, title_token_set: set[str], title_toke
     return False
 
 
+def _detect_role_families(token_set: set[str]) -> set[str]:
+    return {fam for fam, toks in _ALL_ROLE_FAMILIES.items() if token_set & toks}
+
+
+def _detect_conflicting_families(token_set: set[str]) -> set[str]:
+    return {fam for fam, toks in _CONFLICTING_ROLE_FAMILIES.items() if token_set & toks}
+
+
+def _role_type_matches(term_token_set: set[str], title_token_set: set[str]) -> bool:
+    """Verify the job title belongs to a compatible role family (not sales/courses/admin for dev roles)."""
+    title_conflicts = _detect_conflicting_families(title_token_set)
+    term_conflicts = _detect_conflicting_families(term_token_set)
+    # Any conflicting non-target family (e.g. sales/advisor, courses/teacher, recruiter) vetoes the match
+    if title_conflicts - term_conflicts:
+        return False
+
+    term_families = _detect_role_families(term_token_set)
+    if not term_families:
+        return True
+
+    title_families = _detect_role_families(title_token_set)
+    if not title_families:
+        return False
+
+    allowed_families: set[str] = set()
+    for fam in term_families:
+        allowed_families.update(_COMPATIBLE_ROLE_FAMILIES.get(fam, (fam,)))
+    return bool(title_families & allowed_families)
+
+
 def matches_target_role_title(job_title: str, approved_terms: list[str]) -> bool:
     """Return True if *job_title* plausibly matches any approved target role variant.
 
-    Normalizes case, accents, gender suffixes, and punctuation while requiring
-    whole-token domain overlap so clearly off-target titles (e.g. ``Asesor de
-    Call Center`` or ``Ingeniero Civil`` for an AI/Python profile) are discarded
-    before calling the LLM.
+    Normalizes case, accents, gender suffixes, and punctuation while verifying
+    BOTH domain overlap and role-type compatibility so topic-adjacent but
+    off-role titles (e.g. ``Asesor para cursos de Python`` for ``Desarrollador
+    Python``, or ``Asesor de ventas de soluciones IA`` for ``Ingeniero de IA``)
+    are discarded before calling the LLM.
     """
     clean_terms = [t for t in approved_terms if t and t.strip()]
     if not clean_terms:
@@ -432,6 +699,11 @@ def matches_target_role_title(job_title: str, approved_terms: list[str]) -> bool
         term_tokens = _normalize_role_tokens(term)
         if not term_tokens:
             continue
+        term_token_set = set(term_tokens)
+
+        # 0. Role-type compatibility check (vetoes off-family titles like sales/courses/recruiting)
+        if not _role_type_matches(term_token_set, title_token_set):
+            continue
 
         # 1. Exact normalized phrase match on whole token boundaries
         if _phrase_in_tokens(term_tokens, title_tokens):
@@ -442,7 +714,6 @@ def matches_target_role_title(job_title: str, approved_terms: list[str]) -> bool
             meaningful = term_tokens
 
         domain_tokens = [t for t in meaningful if t not in _GENERIC_ROLE_HEADS]
-        generic_tokens = [t for t in meaningful if t in _GENERIC_ROLE_HEADS]
 
         # 2. Roles with domain-specific tokens (e.g. AI, IA, Python, Backend, Data)
         if domain_tokens:
@@ -453,14 +724,7 @@ def matches_target_role_title(job_title: str, approved_terms: list[str]) -> bool
             )
             if matched_domain == len(domain_tokens):
                 return True
-            if (
-                len(domain_tokens) >= 2
-                and matched_domain >= 1
-                and (
-                    not generic_tokens
-                    or bool(title_token_set & _GENERIC_ROLE_HEADS)
-                )
-            ):
+            if len(domain_tokens) >= 2 and matched_domain >= 1:
                 return True
             continue
 

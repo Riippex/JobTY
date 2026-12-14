@@ -240,7 +240,9 @@ function PreferencesTab({
   const [prefs, setPrefs] = useState<Preferences>(() => ({
     ...initial,
     target_roles: initial.target_roles ? initial.target_roles.map((r) => ({ ...r, variants: { ...r.variants } })) : [],
-    search_languages: normalizeLanguageList(initial.search_languages),
+    search_languages: Array.isArray(initial.search_languages)
+      ? normalizeLanguageList(initial.search_languages)
+      : null,
   }));
   const [proposedFromCv, setProposedFromCv] = useState(false);
   const [cvLanguages, setCvLanguages] = useState<string[]>([]);
@@ -252,7 +254,7 @@ function PreferencesTab({
   const [saved, setSaved] = useState(false);
   const [saveError, setSaveError] = useState<string | null>(null);
 
-  // Propose languages from the parsed CV when search_languages haven't been saved yet
+  // Propose languages from the parsed CV ONLY when search_languages has never been configured (null)
   useEffect(() => {
     let cancelled = false;
     fetchCVParsed(profileName)
@@ -278,6 +280,8 @@ function PreferencesTab({
   }, [profileName]);
 
   const activeLanguages = prefs.search_languages ?? [];
+  const allLanguagesDisabled =
+    Array.isArray(prefs.search_languages) && prefs.search_languages.length === 0;
   const targetRoles = prefs.target_roles ?? [];
 
   function setSearchLanguages(next: string[]) {
@@ -391,7 +395,9 @@ function PreferencesTab({
       const payload: Preferences = {
         ...prefs,
         target_roles: sanitizeTargetRoles(targetRoles),
-        search_languages: normalizeLanguageList(activeLanguages),
+        search_languages: Array.isArray(prefs.search_languages)
+          ? normalizeLanguageList(prefs.search_languages)
+          : null,
       };
       await onSave(payload);
       setPrefs(payload);
@@ -510,6 +516,12 @@ function PreferencesTab({
             Add
           </button>
         </div>
+
+        {allLanguagesDisabled && targetRoles.length > 0 && (
+          <p className="text-xs text-amber-400">
+            All search languages are disabled. Enable at least one language to run targeted searches for these roles.
+          </p>
+        )}
 
         {cvLanguages.length > 0 && activeLanguages.length === 0 && (
           <button

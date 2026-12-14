@@ -20,9 +20,22 @@ test("normalizeLanguageCode normalizes names, accents, locales, and levels", () 
   assert.equal(normalizeLanguageCode("   "), "");
 });
 
-test("resolveInitialSearchLanguages proposes CV languages only when none are saved", () => {
-  const proposed = resolveInitialSearchLanguages([], ["Spanish (Native)", "English (C1)"]);
-  assert.deepEqual(proposed, { languages: ["es", "en"], proposedFromCv: true });
+test("resolveInitialSearchLanguages proposes CV languages only when never configured (null/undefined)", () => {
+  const proposedFromUndefined = resolveInitialSearchLanguages(undefined, [
+    "Spanish (Native)",
+    "English (C1)",
+  ]);
+  assert.deepEqual(proposedFromUndefined, { languages: ["es", "en"], proposedFromCv: true });
+
+  const proposedFromNull = resolveInitialSearchLanguages(null, [
+    "Spanish (Native)",
+    "English (C1)",
+  ]);
+  assert.deepEqual(proposedFromNull, { languages: ["es", "en"], proposedFromCv: true });
+
+  // Explicitly disabled all languages ([]) MUST NOT silently re-propose CV languages
+  const explicitlyDisabledAll = resolveInitialSearchLanguages([], ["Spanish", "English"]);
+  assert.deepEqual(explicitlyDisabledAll, { languages: [], proposedFromCv: false });
 
   const preserved = resolveInitialSearchLanguages(["es"], ["Spanish", "English"]);
   assert.deepEqual(preserved, { languages: ["es"], proposedFromCv: false });

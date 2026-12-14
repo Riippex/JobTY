@@ -95,16 +95,16 @@ export function formatLanguageLabel(code: string): string {
 export function resolveInitialSearchLanguages(
   savedLanguages: readonly string[] | undefined | null,
   cvLanguages: readonly string[] | undefined | null
-): { languages: string[]; proposedFromCv: boolean } {
-  const saved = normalizeLanguageList(savedLanguages);
-  if (saved.length > 0) {
-    return { languages: saved, proposedFromCv: false };
+): { languages: string[] | null; proposedFromCv: boolean } {
+  // Distinguish never-configured (null/undefined) from explicitly disabled all ([])
+  if (Array.isArray(savedLanguages)) {
+    return { languages: normalizeLanguageList(savedLanguages), proposedFromCv: false };
   }
   const fromCv = normalizeLanguageList(cvLanguages);
   if (fromCv.length > 0) {
     return { languages: fromCv, proposedFromCv: true };
   }
-  return { languages: [], proposedFromCv: false };
+  return { languages: null, proposedFromCv: false };
 }
 
 function canonicalRoleKey(text: string): string {
