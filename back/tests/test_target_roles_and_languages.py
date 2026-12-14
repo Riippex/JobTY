@@ -377,8 +377,14 @@ def test_title_relevance_filter_normalizes_formatting_and_rejects_off_target() -
     assert matches_target_role_title("Desarrollador Python para software de facturación", approved) is True
     assert matches_target_role_title("Ingeniero Backend Python - Plataforma de ventas y facturación", approved) is True
     assert matches_target_role_title("Ingeniero de IA para servicio al cliente", approved) is True
+    assert matches_target_role_title("Ingeniero de IA para agente conversacional", approved) is True
+    assert matches_target_role_title("Ingeniero de IA para asistente virtual", approved) is True
 
-    # Clearly off-target titles (including topic-adjacent non-engineering roles & substring traps!)
+    # Clearly off-target titles (including topic-adjacent non-engineering & presales roles!)
+    assert matches_target_role_title("Ingeniero de Preventa de IA", approved) is False
+    assert matches_target_role_title("Pre-sales AI Engineer", approved) is False
+    assert matches_target_role_title("Ingeniero de Ventas IA", approved) is False
+    assert matches_target_role_title("Agente de Ventas IA", approved) is False
     assert matches_target_role_title("Asesor para cursos de Python", approved) is False
     assert matches_target_role_title("Asesor de ventas de soluciones IA", approved) is False
     assert matches_target_role_title("Especialista en ventas de soluciones IA", approved) is False
