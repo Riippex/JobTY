@@ -1,7 +1,17 @@
-import test from "node:test";
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
+import test from "node:test";
+import ts from "typescript";
 
-import {
+const source = readFileSync(new URL("../src/lib/targetRoles.ts", import.meta.url), "utf8");
+const transpiled = ts.transpileModule(source, {
+  compilerOptions: {
+    module: ts.ModuleKind.ESNext,
+    target: ts.ScriptTarget.ES2022,
+  },
+}).outputText;
+
+const {
   applyRoleSuggestionsResult,
   formatLanguageLabel,
   mergeAcceptedRole,
@@ -9,7 +19,9 @@ import {
   normalizeLanguageList,
   resolveInitialSearchLanguages,
   sanitizeTargetRoles,
-} from "../src/lib/targetRoles.ts";
+} = await import(
+  `data:text/javascript;base64,${Buffer.from(transpiled, "utf8").toString("base64")}`
+);
 
 test("normalizeLanguageCode normalizes names, accents, locales, and levels", () => {
   assert.equal(normalizeLanguageCode("Spanish"), "es");
