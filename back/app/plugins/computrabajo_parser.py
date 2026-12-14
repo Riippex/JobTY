@@ -17,6 +17,7 @@ from typing import Any, Literal
 from urllib.parse import urljoin, urlsplit, urlunsplit
 
 from app.plugins.base_board import JobListing, SourceHealthStatus
+from app.services.discovery_planner import build_query_variants
 
 _COUNTRY_TO_SUBDOMAIN: dict[str, str] = {
     "co": "co",
@@ -168,6 +169,22 @@ def _slugify(value: str) -> str:
     return slug
 
 
+_NON_CITY_LOCATIONS: frozenset[str] = frozenset(
+    {"remote", "remoto", "teletrabajo", "colombia", "latam", "worldwide"}
+)
+
+
+def _extract_city_locations(locations: list[str]) -> list[str]:
+    seen: set[str] = set()
+    cities: list[str] = []
+    for loc in locations:
+        slug = _slugify(loc)
+        if slug and slug not in _NON_CITY_LOCATIONS and slug not in seen:
+            seen.add(slug)
+            cities.append(loc.strip())
+    return cities
+
+
 def build_search_url(
     base_url: str,
     keywords: list[str],
@@ -177,11 +194,7 @@ def build_search_url(
     """Build a current Computrabajo search URL (``https://{cc}.computrabajo.com/trabajo-de-...``)."""
     base = base_url.rstrip("/")
     primary_kw = next((_slugify(k) for k in keywords if _slugify(k)), "")
-    non_remote_locs = [
-        _slugify(loc)
-        for loc in locations
-        if _slugify(loc) and _slugify(loc) not in ("remote", "remoto", "teletrabajo", "colombia", "latam", "worldwide")
-    ]
+    non_remote_locs = [_slugify(loc) for loc in _extract_city_locations(locations)]
 
     if primary_kw:
         path = f"/trabajo-de-{primary_kw}"
@@ -196,6 +209,46 @@ def build_search_url(
     if non_remote_locs:
         return f"{base}/empleos-en-{non_remote_locs[0]}"
     return f"{base}/empleos"
+
+
+def build_search_urls(
+    base_url: str,
+    keywords: list[str],
+    locations: list[str],
+    remote_only: bool,
+    *,
+    max_queries: int = 12,
+) -> list[str]:
+    """Build separate, deduplicated targeted Computrabajo search URLs per variant.
+
+    Never concatenates multiple titles into one URL and never falls back to a
+    broad general ``/empleos`` search when no usable keyword/role variant exists.
+    """
+    usable_keywords = [k.strip() for k in keywords if k and _slugify(k)]
+    if not usable_keywords:
+        return []
+
+    effective_locations = [] if remote_only else _extract_city_locations(locations)
+    variants = build_query_variants(
+        usable_keywords,
+        effective_locations,
+        max_variants=max(max_queries * 2, len(usable_keywords)),
+        allow_empty_keyword=False,
+    )
+
+    urls: list[str] = []
+    seen_urls: set[str] = set()
+    for variant in variants:
+        if not _slugify(variant.keyword):
+            continue
+        loc_arg = [variant.location] if variant.location else []
+        url = build_search_url(base_url, [variant.keyword], loc_arg, remote_only)
+        if url not in seen_urls:
+            seen_urls.add(url)
+            urls.append(url)
+            if len(urls) >= max_queries:
+                break
+    return urls
 
 
 def strip_list_tracking_fragment(url: str) -> str:

@@ -7,7 +7,7 @@
     "build": "next build",
     "start": "next start",
     "lint": "eslint",
-    "test": "node --test tests/feedSync.test.mjs"
+    "test": "node --test tests/feedSync.test.mjs tests/targetRoles.test.mjs"
   },
   "dependencies": {
     "next": "16.2.4",
