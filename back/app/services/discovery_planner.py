@@ -719,24 +719,32 @@ def _domain_token_matches(domain_tok: str, title_token_set: set[str], title_toke
     return False
 
 
-def _detect_role_families(token_set: set[str]) -> set[str]:
-    return {fam for fam, toks in _ALL_ROLE_FAMILIES.items() if token_set & toks}
+def _detect_effective_conflicts(token_set: set[str], tokens: list[str]) -> set[str]:
+    """Detect conflicting role families for either a saved target role or a job title.
 
+    When an explicit engineering builder head (e.g. ``Ingeniero``, ``Desarrollador``)
+    is present, product-clause nouns like ``agente`` in ``Ingeniero de IA para
+    agente conversacional`` or ``facturación`` in ``Desarrollador Python para
+    software de facturación`` are NOT treated as commercial/clerical occupations.
+    Explicit occupation heads (before ``para``/``for``), ``preventa``/``presales``,
+    and direct sales-engineering phrases still classify as conflicting families.
+    """
+    has_explicit_eng_head = bool(token_set & _EXPLICIT_ENGINEERING_HEADS)
+    if not has_explicit_eng_head:
+        conflicts = {fam for fam, toks in _CONFLICTING_ROLE_FAMILIES.items() if token_set & toks}
+        for fam, phrases in _CONFLICTING_ROLE_PHRASES.items():
+            if any(_phrase_in_tokens(list(phrase), tokens) for phrase in phrases):
+                conflicts.add(fam)
+        return conflicts
 
-def _detect_conflicting_heads(token_set: set[str], tokens: list[str]) -> set[str]:
-    # Tokens appearing after a product-clause preposition ("para"/"for") like
-    # "asistente virtual" in "Ingeniero de IA para asistente virtual" describe
-    # the product rather than the occupation head when an engineering head leads.
     head_tokens = tokens
-    if token_set & _EXPLICIT_ENGINEERING_HEADS:
-        for idx, tok in enumerate(tokens):
-            if tok in ("para", "for") and idx > 0 and (set(tokens[:idx]) & _EXPLICIT_ENGINEERING_HEADS):
-                head_tokens = tokens[:idx]
-                break
+    for idx, tok in enumerate(tokens):
+        if tok in ("para", "for") and idx > 0 and (set(tokens[:idx]) & _EXPLICIT_ENGINEERING_HEADS):
+            head_tokens = tokens[:idx]
+            break
     head_token_set = set(head_tokens)
 
     conflicts = {fam for fam, toks in _CONFLICTING_OCCUPATION_HEADS.items() if head_token_set & toks}
-    # Always catch explicit presales/preventa qualifiers anywhere in the title
     if token_set & {"preventa", "presales"}:
         conflicts.add("sales_commercial")
     for fam, phrases in _CONFLICTING_ROLE_PHRASES.items():
@@ -745,47 +753,31 @@ def _detect_conflicting_heads(token_set: set[str], tokens: list[str]) -> set[str
     return conflicts
 
 
-def _detect_conflicting_families(token_set: set[str]) -> set[str]:
-    return {fam for fam, toks in _CONFLICTING_ROLE_FAMILIES.items() if token_set & toks}
+def _detect_role_families(token_set: set[str], tokens: list[str]) -> set[str]:
+    families = {fam for fam, toks in _CORE_ROLE_FAMILIES.items() if token_set & toks}
+    families.update(_detect_effective_conflicts(token_set, tokens))
+    return families
 
 
 def _role_type_matches(
     term_token_set: set[str],
+    term_tokens: list[str],
     title_token_set: set[str],
     title_tokens: list[str],
 ) -> bool:
-    """Verify the job title belongs to a compatible role family.
-
-    Non-target occupation heads (e.g. ``Asesor``, ``Vendedor``, ``Instructor``,
-    ``Reclutador``, ``Auxiliar``, ``Preventa``/``Presales``) veto a match.
-    Business/product domain nouns (e.g. ``facturación`` in ``Desarrollador
-    Python para software de facturación`` or ``agente conversacional`` in
-    ``Ingeniero de IA para agente conversacional``) do NOT veto titles that
-    carry an explicit engineering builder head, while still vetoing ambiguous
-    specialist titles (e.g. ``Especialista en ventas de IA``).
-    """
-    term_conflicts = _detect_conflicting_families(term_token_set)
-
-    # 1. Explicit conflicting occupation heads & presales/sales-engineer phrases always veto
-    title_head_conflicts = _detect_conflicting_heads(title_token_set, title_tokens)
-    if title_head_conflicts - term_conflicts:
+    """Verify the job title belongs to a compatible role family using symmetric classification."""
+    term_conflicts = _detect_effective_conflicts(term_token_set, term_tokens)
+    title_conflicts = _detect_effective_conflicts(title_token_set, title_tokens)
+    if title_conflicts - term_conflicts:
         return False
 
-    term_families = _detect_role_families(term_token_set)
+    term_families = _detect_role_families(term_token_set, term_tokens)
     if not term_families:
         return True
 
-    title_families = _detect_role_families(title_token_set)
+    title_families = _detect_role_families(title_token_set, title_tokens)
     if not title_families:
         return False
-
-    # 2. Domain/department modifiers (ventas, cursos, facturación, agente, etc.) veto titles
-    #    that lack an explicit engineering builder head when targeting engineering roles
-    has_explicit_eng_head = bool(title_token_set & _EXPLICIT_ENGINEERING_HEADS)
-    if not has_explicit_eng_head:
-        title_domain_conflicts = _detect_conflicting_families(title_token_set)
-        if title_domain_conflicts - term_conflicts:
-            return False
 
     allowed_families: set[str] = set()
     for fam in term_families:
@@ -818,7 +810,7 @@ def matches_target_role_title(job_title: str, approved_terms: list[str]) -> bool
         term_token_set = set(term_tokens)
 
         # 0. Role-type compatibility check (vetoes off-family titles like sales/courses/recruiting)
-        if not _role_type_matches(term_token_set, title_token_set, title_tokens):
+        if not _role_type_matches(term_token_set, term_tokens, title_token_set, title_tokens):
             continue
 
         # 1. Exact normalized phrase match on whole token boundaries

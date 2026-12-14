@@ -400,6 +400,19 @@ def test_title_relevance_filter_normalizes_formatting_and_rejects_off_target() -
 
     # A profile explicitly targeting commercial roles still matches commercial titles
     assert matches_target_role_title("Asesor Comercial de Soluciones IA", ["Asesor Comercial"]) is True
+    assert matches_target_role_title("Ingeniero de Preventa de IA", ["Ingeniero de Preventa de IA"]) is True
+
+    # Symmetric rule: saving an engineering target with a product-domain noun ("agente", "facturación")
+    # must NOT grant permission to match presales/commercial or clerical roles!
+    agent_target = ["Ingeniero de IA para agente conversacional"]
+    assert matches_target_role_title("Ingeniero de IA para agente conversacional", agent_target) is True
+    assert matches_target_role_title("Ingeniero de Preventa de IA", agent_target) is False
+    assert matches_target_role_title("Asesor de ventas de soluciones IA", agent_target) is False
+    assert matches_target_role_title("Agente de Ventas IA", agent_target) is False
+
+    billing_target = ["Desarrollador Python para software de facturación"]
+    assert matches_target_role_title("Desarrollador Python para software de facturación", billing_target) is True
+    assert matches_target_role_title("Auxiliar de facturación con Python", billing_target) is False
 
 
 @pytest.mark.asyncio
