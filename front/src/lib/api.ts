@@ -2,8 +2,9 @@ import {
   buildWebSocketUrl as normalizeWebSocketUrl,
   type AgentRunStatus,
 } from "./feedSync";
+import type { TargetRole } from "./targetRoles";
 
-export type { AgentRunStatus };
+export type { AgentRunStatus, TargetRole };
 
 export const API_URL =
   process.env.NEXT_PUBLIC_API_URL?.trim() || "http://localhost:8000";
@@ -58,6 +59,8 @@ export type SalaryPeriod = "year" | "month" | "hour";
 
 export interface Preferences {
   keywords: string[];
+  target_roles?: TargetRole[];
+  search_languages?: string[] | null;
   locations: string[];
   remote_only: boolean;
   min_salary: number | null;
@@ -65,6 +68,14 @@ export interface Preferences {
   salary_period?: SalaryPeriod | null;
   max_applications_per_run: number;
   job_types: string[];
+}
+
+export interface TargetRoleSuggestionsResponse {
+  suggested_roles: TargetRole[];
+  suggested_languages: string[];
+  cv_languages: string[];
+  provider: string | null;
+  model: string | null;
 }
 
 export interface Profile {
@@ -116,6 +127,19 @@ export function updateProfile(
     method: "PATCH",
     body: JSON.stringify({ preferences }),
   });
+}
+
+export function suggestProfileRoles(
+  name: string,
+  languages?: string[]
+): Promise<TargetRoleSuggestionsResponse> {
+  return apiFetch<TargetRoleSuggestionsResponse>(
+    `/profiles/${encodeURIComponent(name)}/suggest-roles`,
+    {
+      method: "POST",
+      body: JSON.stringify(languages && languages.length > 0 ? { languages } : {}),
+    }
+  );
 }
 
 export function deleteProfile(name: string): Promise<void> {
