@@ -44,6 +44,7 @@ from app.plugins.base_board import (
 )
 from app.plugins.computrabajo_parser import (
     build_search_url,
+    build_search_urls,
     classify_apply_page,
     detect_captcha,
     detect_session_state,
@@ -51,10 +52,12 @@ from app.plugins.computrabajo_parser import (
     extract_result_urls,
     parse_detail_html,
     resolve_computrabajo_base_url,
+    strip_list_tracking_fragment,
     verify_submission_confirmation,
 )
 from app.services import config_store
 from app.services.session_manager import AuthState, SessionManager
+from app.services.url_normalizer import normalize_job_url
 
 if TYPE_CHECKING:
     from playwright.async_api import Browser, BrowserContext, Page
@@ -182,6 +185,33 @@ class ComputrabajoBoard(BaseJobBoard):
     ) -> str:
         return build_search_url(self._base, keywords, locations, remote_only)
 
+    def _build_search_urls(
+        self,
+        keywords: list[str],
+        locations: list[str],
+        remote_only: bool,
+        *,
+        max_queries: int = 12,
+    ) -> list[str]:
+        return build_search_urls(
+            self._base,
+            keywords,
+            locations,
+            remote_only,
+            max_queries=max_queries,
+        )
+
+    @staticmethod
+    def _canonical_vacancy_keys(url: str, source_job_id: str | None = None) -> tuple[str, ...]:
+        keys: list[str] = []
+        offer_id = extract_offer_id(url) or source_job_id
+        if offer_id:
+            keys.append(f"id:{offer_id.upper()}")
+        norm = normalize_job_url(strip_list_tracking_fragment(url))
+        if norm:
+            keys.append(f"url:{norm}")
+        return tuple(keys)
+
     async def _maybe_pause(self, low: float = 0.8, high: float = 2.5) -> None:
         if not self._skip_delays:
             await _pause(low, high)
@@ -284,12 +314,33 @@ class ComputrabajoBoard(BaseJobBoard):
     ) -> DiscoveryResult:
         """Discover complete vacancies via read-only HTTP (or injected transport).
 
-        Collects stable vacancy URLs from search results first, then fetches
+        Executes separate targeted search URLs per role/keyword variant (never
+        concatenating titles into one URL and never falling back to a general
+        ``/empleos`` search when targeted queries are empty), deduplicates
+        vacancies across queries by canonical offer ID / URL, then fetches
         each detail page independently without holding DOM handles.
         """
         now_iso = datetime.now(UTC).isoformat()
-        search_url = self._build_search_url(keywords, locations, remote_only)
+        search_urls = self._build_search_urls(keywords, locations, remote_only)
         limit = max(0, max_results)
+
+        if not search_urls:
+            return DiscoveryResult(
+                source=self.source_id,
+                status="empty",
+                fetched_at=now_iso,
+                queries_run=[],
+                message=(
+                    "No target roles or search keywords configured for targeted "
+                    "Computrabajo search"
+                ),
+            )
+
+        queries_run: list[str] = []
+        per_query_urls: list[list[str]] = []
+        query_failure_kinds: list[str] = []
+        query_errors: list[str] = []
+        retry_after_seconds: int | None = None
 
         try:
             async with httpx.AsyncClient(
@@ -298,48 +349,102 @@ class ComputrabajoBoard(BaseJobBoard):
                 timeout=self._timeout / 1000.0,
                 transport=self._transport,
             ) as client:
-                resp = await client.get(search_url)
-                if resp.status_code == 429:
+                for search_url in search_urls:
+                    queries_run.append(search_url)
+                    try:
+                        resp = await client.get(search_url)
+                    except httpx.HTTPError as exc:
+                        query_failure_kinds.append("network_error")
+                        query_errors.append(f"Computrabajo network error ({search_url}): {exc}")
+                        continue
+
+                    if resp.status_code == 429:
+                        query_failure_kinds.append("rate_limited")
+                        query_errors.append("Computrabajo returned HTTP 429 rate limit")
+                        ra = resp.headers.get("Retry-After")
+                        if ra and ra.isdigit():
+                            retry_after_seconds = int(ra)
+                        break
+                    if resp.status_code in (401, 403):
+                        query_failure_kinds.append("blocked")
+                        query_errors.append(
+                            f"Computrabajo blocked search request (HTTP {resp.status_code})"
+                        )
+                        break
+                    if resp.status_code >= 400:
+                        query_failure_kinds.append("network_error")
+                        query_errors.append(
+                            f"Computrabajo search returned HTTP {resp.status_code}"
+                        )
+                        continue
+
+                    parsed_search = extract_result_urls(resp.text, self._base)
+                    if parsed_search.status == "empty":
+                        continue
+                    if parsed_search.status != "ok":
+                        query_failure_kinds.append(parsed_search.status)
+                        if parsed_search.message:
+                            query_errors.append(parsed_search.message)
+                        if parsed_search.status in ("blocked", "rate_limited"):
+                            break
+                        continue
+
+                    if parsed_search.urls:
+                        per_query_urls.append(parsed_search.urls)
+
+                # Interleave across queries (round-robin) and deduplicate by canonical identity
+                # so every target role variant is represented within max_results.
+                deduped_urls: list[str] = []
+                seen_url_keys: set[str] = set()
+                max_depth = max((len(group) for group in per_query_urls), default=0)
+                for idx in range(max_depth):
+                    for group in per_query_urls:
+                        if idx >= len(group):
+                            continue
+                        candidate_url = group[idx]
+                        keys = self._canonical_vacancy_keys(candidate_url)
+                        if any(k in seen_url_keys for k in keys):
+                            continue
+                        seen_url_keys.update(keys)
+                        deduped_urls.append(candidate_url)
+
+                if not deduped_urls:
+                    if query_failure_kinds:
+                        if "rate_limited" in query_failure_kinds:
+                            status = "rate_limited"
+                        elif "blocked" in query_failure_kinds:
+                            status = "blocked"
+                        elif "auth_required" in query_failure_kinds:
+                            status = "auth_required"
+                        elif "network_error" in query_failure_kinds:
+                            status = "network_error"
+                        else:
+                            status = "selector_changed"
+                        return DiscoveryResult(
+                            source=self.source_id,
+                            status=status,  # type: ignore[arg-type]
+                            fetched_at=now_iso,
+                            queries_run=queries_run,
+                            message="; ".join(query_errors[:3]) if query_errors else None,
+                            retry_after_seconds=retry_after_seconds,
+                        )
+
                     return DiscoveryResult(
                         source=self.source_id,
-                        status="rate_limited",
+                        status="empty",
                         fetched_at=now_iso,
-                        queries_run=[search_url],
-                        message="Computrabajo returned HTTP 429 rate limit",
-                    )
-                if resp.status_code in (401, 403):
-                    return DiscoveryResult(
-                        source=self.source_id,
-                        status="blocked",
-                        fetched_at=now_iso,
-                        queries_run=[search_url],
-                        message=f"Computrabajo blocked search request (HTTP {resp.status_code})",
-                    )
-                if resp.status_code >= 400:
-                    return DiscoveryResult(
-                        source=self.source_id,
-                        status="network_error",
-                        fetched_at=now_iso,
-                        queries_run=[search_url],
-                        message=f"Computrabajo search returned HTTP {resp.status_code}",
+                        queries_run=queries_run,
+                        message=(
+                            "No Computrabajo vacancies matched the targeted search queries"
+                        ),
                     )
 
-                parsed_search = extract_result_urls(resp.text, self._base)
-                if parsed_search.status != "ok":
-                    return DiscoveryResult(
-                        source=self.source_id,
-                        status=parsed_search.status,
-                        fetched_at=now_iso,
-                        queries_run=[search_url],
-                        message=parsed_search.message,
-                    )
-
-                # Snapshot stable URLs BEFORE fetching any details
-                target_urls = parsed_search.urls[:limit]
+                # Snapshot stable deduplicated URLs BEFORE fetching any details
+                target_urls = deduped_urls[:limit]
                 listings: list[JobListing] = []
+                seen_listing_keys: set[str] = set()
                 detail_errors: list[str] = []
                 detail_failure_kinds: list[str] = []
-                retry_after_seconds: int | None = None
 
                 for job_url in target_urls:
                     try:
@@ -369,6 +474,12 @@ class ComputrabajoBoard(BaseJobBoard):
                             continue
                         listing = parse_detail_html(d_resp.text, str(d_resp.url))
                         if listing is not None:
+                            listing_keys = self._canonical_vacancy_keys(
+                                listing.url, listing.source_job_id
+                            )
+                            if any(k in seen_listing_keys for k in listing_keys):
+                                continue
+                            seen_listing_keys.update(listing_keys)
                             listings.append(listing)
                         else:
                             detail_failure_kinds.append("selector_changed")
@@ -377,14 +488,17 @@ class ComputrabajoBoard(BaseJobBoard):
                         detail_failure_kinds.append("network_error")
                         detail_errors.append(f"{job_url}: {exc}")
 
-                if not listings and detail_errors:
-                    if "rate_limited" in detail_failure_kinds:
+                all_errors = query_errors + detail_errors
+                all_failure_kinds = query_failure_kinds + detail_failure_kinds
+
+                if not listings and all_errors:
+                    if "rate_limited" in all_failure_kinds:
                         status = "rate_limited"
-                    elif "blocked" in detail_failure_kinds:
+                    elif "blocked" in all_failure_kinds:
                         status = "blocked"
-                    elif "auth_required" in detail_failure_kinds:
+                    elif "auth_required" in all_failure_kinds:
                         status = "auth_required"
-                    elif "network_error" in detail_failure_kinds:
+                    elif "network_error" in all_failure_kinds:
                         status = "network_error"
                     else:
                         status = "selector_changed"
@@ -392,30 +506,31 @@ class ComputrabajoBoard(BaseJobBoard):
                         source=self.source_id,
                         status=status,  # type: ignore[arg-type]
                         fetched_at=now_iso,
-                        total_fetched=len(parsed_search.urls),
+                        total_fetched=len(deduped_urls),
                         matched_count=0,
-                        queries_run=[search_url],
-                        message="; ".join(detail_errors[:3]),
+                        queries_run=queries_run,
+                        message="; ".join(all_errors[:3]),
                         retry_after_seconds=retry_after_seconds,
                     )
 
-                final_status = "partial" if detail_errors else ("ok" if listings else "empty")
+                final_status = "partial" if all_errors else ("ok" if listings else "empty")
                 return DiscoveryResult(
                     source=self.source_id,
                     status=final_status,  # type: ignore[arg-type]
                     listings=listings,
                     fetched_at=now_iso,
-                    total_fetched=len(parsed_search.urls),
+                    total_fetched=len(deduped_urls),
                     matched_count=len(listings),
-                    queries_run=[search_url],
-                    message="; ".join(detail_errors[:3]) if detail_errors else None,
+                    queries_run=queries_run,
+                    message="; ".join(all_errors[:3]) if all_errors else None,
+                    retry_after_seconds=retry_after_seconds,
                 )
         except httpx.HTTPError as exc:
             return DiscoveryResult(
                 source=self.source_id,
                 status="network_error",
                 fetched_at=now_iso,
-                queries_run=[search_url],
+                queries_run=queries_run or search_urls[:1],
                 message=f"Computrabajo network error: {exc}",
             )
 

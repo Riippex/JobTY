@@ -23,12 +23,19 @@ from app.plugins.base_board import (
     SourceCapabilities,
     SourceHealthStatus,
 )
+from app.plugins.computrabajo_parser import extract_offer_id, strip_list_tracking_fragment
 from app.plugins.greenhouse import GreenhouseBoardSource, sanitize_board_tokens
 from app.plugins.indeed_mcp import IndeedMcpSource
 from app.plugins.remotive import RemotiveSource
 from app.services import config_store
+from app.services.discovery_planner import (
+    collect_approved_role_terms,
+    matches_target_role_title,
+    resolve_search_terms,
+)
 from app.services.job_scorer import evaluate_job
 from app.services.job_store import upsert_vacancy
+from app.services.url_normalizer import normalize_job_url
 
 logger = logging.getLogger(__name__)
 
@@ -211,13 +218,15 @@ async def run_discovery(
     or ``access_unverified``.
     """
     prefs = profile.preferences or {}
-    keywords = [str(k) for k in prefs.get("keywords", []) if k]
+    keywords, has_target_roles = resolve_search_terms(prefs)
+    approved_role_terms = collect_approved_role_terms(prefs) if has_target_roles else []
     locations = [str(loc) for loc in prefs.get("locations", []) if loc]
     remote_only = bool(prefs.get("remote_only", False))
 
     source_records: list[dict[str, Any]] = []
     persisted_jobs: list[Job] = []
     seen_job_ids: set[int] = set()
+    seen_listing_keys: set[str] = set()
     new_count = 0
     evaluated_count = 0
     coverage_summary: dict[str, int] = {
@@ -227,21 +236,29 @@ async def run_discovery(
     }
 
     for source in sources:
-        try:
-            result = await source.discover(
-                keywords=keywords,
-                locations=locations,
-                remote_only=remote_only,
-                max_results=max_results_per_source,
-            )
-        except Exception as exc:
-            logger.warning("Discovery source '%s' raised unexpected error: %s", source.source_id, exc)
+        if has_target_roles and not keywords:
             result = DiscoveryResult(
                 source=source.source_id,
-                status="network_error",
+                status="empty",
                 fetched_at=datetime.now(UTC).isoformat(),
-                message=str(exc),
+                message="No active target role variants match the selected search languages",
             )
+        else:
+            try:
+                result = await source.discover(
+                    keywords=keywords,
+                    locations=locations,
+                    remote_only=remote_only,
+                    max_results=max_results_per_source,
+                )
+            except Exception as exc:
+                logger.warning("Discovery source '%s' raised unexpected error: %s", source.source_id, exc)
+                result = DiscoveryResult(
+                    source=source.source_id,
+                    status="network_error",
+                    fetched_at=datetime.now(UTC).isoformat(),
+                    message=str(exc),
+                )
 
         record = _record_health(source, result)
         source_records.append(record.to_dict())
@@ -250,6 +267,26 @@ async def run_discovery(
             coverage_summary[key] += int(result.coverage.get(key, 0))
 
         for listing in result.listings:
+            listing_source = (listing.source or source.source_id or "").strip().lower()
+            offer_id = (
+                extract_offer_id(listing.url) if listing_source == "computrabajo" else None
+            ) or listing.source_job_id
+            clean_url = (
+                strip_list_tracking_fragment(listing.url)
+                if listing_source == "computrabajo"
+                else listing.url
+            )
+            norm_url = normalize_job_url(clean_url)
+            keys = [f"url:{norm_url}"] if norm_url else []
+            if offer_id:
+                keys.append(f"id:{listing_source}:{str(offer_id).strip().upper()}")
+            if keys and any(k in seen_listing_keys for k in keys):
+                continue
+            seen_listing_keys.update(keys)
+
+            if has_target_roles and not matches_target_role_title(listing.title, approved_role_terms):
+                continue
+
             extra = listing.extra if isinstance(listing.extra, dict) else {}
             job_row, created = await upsert_vacancy(
                 db,

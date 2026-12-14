@@ -32,6 +32,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.database import AsyncSessionLocal
 from app.models.db import AgentRun, ApplicationAttempt, CVCache, Profile
 from app.plugins.base_board import BaseJobBoard, CaptchaDetectedError, JobListing
+from app.plugins.computrabajo_parser import extract_offer_id, strip_list_tracking_fragment
 from app.routers import profiles as profiles_router
 from app.services import config_store
 from app.services.application_service import (
@@ -39,6 +40,11 @@ from app.services.application_service import (
     create_automatic_attempt,
     execute_attempt,
     prepare_assisted_attempt,
+)
+from app.services.discovery_planner import (
+    collect_approved_role_terms,
+    matches_target_role_title,
+    resolve_search_terms,
 )
 from app.services.job_scorer import evaluate_job
 from app.services.job_store import upsert_vacancy
@@ -52,6 +58,7 @@ from app.services.run_policy import (
     freeze_cv_pdf_snapshot,
     resolve_effective_policy,
 )
+from app.services.url_normalizer import normalize_job_url
 
 logger = logging.getLogger(__name__)
 
@@ -554,6 +561,20 @@ async def _execute_reserved_run(
         )
 
 
+def _vacancy_identity_keys(job: JobListing, board_source: str) -> tuple[str, ...]:
+    """Compute canonical identity keys for cross-query/cross-board deduplication."""
+    keys: list[str] = []
+    source = (job.source or board_source or "").strip().lower()
+    offer_id = (extract_offer_id(job.url) if source == "computrabajo" else None) or job.source_job_id
+    if offer_id:
+        keys.append(f"id:{source}:{str(offer_id).strip().upper()}")
+    clean_url = strip_list_tracking_fragment(job.url) if source == "computrabajo" else job.url
+    norm_url = normalize_job_url(clean_url)
+    if norm_url:
+        keys.append(f"url:{norm_url}")
+    return tuple(keys)
+
+
 def _deadline_exceeded(monotonic_start: float, max_duration_seconds: int) -> bool:
     return (time.monotonic() - monotonic_start) >= max_duration_seconds
 
@@ -578,11 +599,34 @@ async def _run_loop(
     frozen_parsed_cv: dict[str, Any] = dict(snapshot.get("parsed_cv") or {})
     frozen_cv_hash: str | None = snapshot.get("cv_hash")
 
-    keywords: list[str] = [str(k) for k in frozen_prefs.get("keywords", []) if k]
+    search_terms, has_target_roles = resolve_search_terms(frozen_prefs)
+    approved_role_terms = collect_approved_role_terms(frozen_prefs) if has_target_roles else []
     locations: list[str] = [str(loc) for loc in frozen_prefs.get("locations", []) if loc]
     remote_only: bool = bool(frozen_prefs.get("remote_only", False))
     cv_path = str(snapshot.get("cv_snapshot_path") or profiles_router._cv_path(profile_name))
     budget: dict[str, int] = {"dispatched_submissions": 0}
+    seen_vacancy_keys: set[str] = set()
+
+    if has_target_roles and not search_terms:
+        msg = (
+            "No active target role variants match the selected search languages — "
+            "enable a language or add a matching variant before running"
+        )
+        logger.info(msg)
+        await _broadcast(
+            _build_event(
+                "skipped",
+                {
+                    "title": "Targeted search",
+                    "company": "",
+                    "url": "",
+                    "reason": msg,
+                },
+                profile=profile_name,
+                run_id=run_id,
+            )
+        )
+        return "stopped"
 
     plugins = _build_plugins_for_run(policy.sources, profile_name=profile_name)
     if not plugins:
@@ -614,10 +658,10 @@ async def _run_loop(
             break
 
         board_name = type(board).__name__
-        logger.info("Searching on %s …", board_name)
+        logger.info("Searching on %s with terms=%s …", board_name, search_terms)
 
         try:
-            listings = await board.search(keywords, locations, remote_only)
+            listings = await board.search(search_terms, locations, remote_only)
         except CaptchaDetectedError as exc:
             logger.warning(
                 "CAPTCHA on %s — isolating source and continuing remaining boards: %s",
@@ -647,8 +691,55 @@ async def _run_loop(
             )
             continue
 
-        capped_listings = listings[: policy.max_discovery_per_source]
-        for job in capped_listings:
+        if not listings:
+            logger.info("Targeted search on %s returned 0 vacancies", board_name)
+            await _broadcast(
+                _build_event(
+                    "skipped",
+                    {
+                        "title": board_name,
+                        "company": "",
+                        "url": "",
+                        "reason": f"No vacancies found on {board.source_id} for the configured target queries",
+                    },
+                    profile=profile_name,
+                    run_id=run_id,
+                )
+            )
+            continue
+
+        # Deduplicate across queries/boards by canonical identity and filter off-target titles BEFORE LLM evaluation
+        candidate_listings: list[JobListing] = []
+        for job in listings:
+            vkeys = _vacancy_identity_keys(job, board.source_id)
+            if vkeys and any(k in seen_vacancy_keys for k in vkeys):
+                logger.debug("Skipping duplicate vacancy across queries: %s (%s)", job.title, job.url)
+                continue
+            seen_vacancy_keys.update(vkeys)
+
+            if has_target_roles and not matches_target_role_title(job.title, approved_role_terms):
+                _state["jobs_skipped"] += 1
+                logger.debug("Filtering off-target title before LLM evaluation: %s", job.title)
+                await _broadcast(
+                    _build_event(
+                        "skipped",
+                        {
+                            "title": job.title,
+                            "company": job.company,
+                            "url": job.url,
+                            "reason": "title outside target roles",
+                        },
+                        profile=profile_name,
+                        run_id=run_id,
+                    )
+                )
+                continue
+
+            candidate_listings.append(job)
+            if len(candidate_listings) >= policy.max_discovery_per_source:
+                break
+
+        for job in candidate_listings:
             if _state["status"] == "stopping":
                 return "stopped"
 

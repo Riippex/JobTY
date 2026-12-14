@@ -1,0 +1,92 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+
+import {
+  formatLanguageLabel,
+  mergeAcceptedRole,
+  normalizeLanguageCode,
+  normalizeLanguageList,
+  resolveInitialSearchLanguages,
+  sanitizeTargetRoles,
+} from "../src/lib/targetRoles.ts";
+
+test("normalizeLanguageCode normalizes names, accents, locales, and levels", () => {
+  assert.equal(normalizeLanguageCode("Spanish"), "es");
+  assert.equal(normalizeLanguageCode("Español (Nativo)"), "es");
+  assert.equal(normalizeLanguageCode("es-CO"), "es");
+  assert.equal(normalizeLanguageCode("English C1"), "en");
+  assert.equal(normalizeLanguageCode("Inglés - Avanzado"), "en");
+  assert.equal(normalizeLanguageCode("Português"), "pt");
+  assert.equal(normalizeLanguageCode("   "), "");
+});
+
+test("resolveInitialSearchLanguages proposes CV languages only when none are saved", () => {
+  const proposed = resolveInitialSearchLanguages([], ["Spanish (Native)", "English (C1)"]);
+  assert.deepEqual(proposed, { languages: ["es", "en"], proposedFromCv: true });
+
+  const preserved = resolveInitialSearchLanguages(["es"], ["Spanish", "English"]);
+  assert.deepEqual(preserved, { languages: ["es"], proposedFromCv: false });
+});
+
+test("sanitizeTargetRoles trims values, normalizes language keys, and drops empty entries", () => {
+  const cleaned = sanitizeTargetRoles([
+    {
+      title: "  Ingeniero   de IA ",
+      variants: { Spanish: " Ingeniero de IA ", English: " AI Engineer ", fr: "   " },
+    },
+    {
+      title: "",
+      variants: { es: "Desarrollador Backend Python" },
+    },
+    {
+      title: "   ",
+      variants: { es: "" },
+    },
+  ]);
+
+  assert.deepEqual(cleaned, [
+    {
+      title: "Ingeniero de IA",
+      variants: { es: "Ingeniero de IA", en: "AI Engineer" },
+    },
+    {
+      title: "Desarrollador Backend Python",
+      variants: { es: "Desarrollador Backend Python" },
+    },
+  ]);
+});
+
+test("mergeAcceptedRole merges duplicates without mutating original array", () => {
+  const existing = [
+    {
+      title: "Ingeniero de IA",
+      variants: { es: "Ingeniero de IA" },
+    },
+  ];
+  const merged = mergeAcceptedRole(existing, {
+    title: "Ingeniero de IA",
+    variants: { es: "Ingeniero de IA", en: "AI Engineer" },
+  });
+
+  // Original state stays untouched
+  assert.deepEqual(existing[0].variants, { es: "Ingeniero de IA" });
+  assert.deepEqual(merged, [
+    {
+      title: "Ingeniero de IA",
+      variants: { es: "Ingeniero de IA", en: "AI Engineer" },
+    },
+  ]);
+
+  const withSecond = mergeAcceptedRole(merged, {
+    title: "Desarrollador Backend Python",
+    variants: { es: "Desarrollador Backend Python", en: "Python Backend Developer" },
+  });
+  assert.equal(withSecond.length, 2);
+});
+
+test("normalizeLanguageList deduplicates and formatLanguageLabel returns readable labels", () => {
+  assert.deepEqual(normalizeLanguageList(["Spanish", "es-CO", "English", "en"]), ["es", "en"]);
+  assert.equal(formatLanguageLabel("es"), "Español (es)");
+  assert.equal(formatLanguageLabel("en"), "English (en)");
+  assert.equal(formatLanguageLabel("jp"), "JP");
+});

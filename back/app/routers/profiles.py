@@ -10,7 +10,20 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.database import get_db
 from app.models.db import CVCache, Profile
-from app.models.profile import CVInfo, ProfileCreate, ProfileResponse, ProfileUpdate
+from app.models.profile import (
+    CVInfo,
+    ProfileCreate,
+    ProfileResponse,
+    ProfileUpdate,
+    TargetRoleSuggestionsResponse,
+    TargetRoleSuggestRequest,
+)
+from app.services.llm_provider import LLMParseError
+from app.services.role_suggester import (
+    ParsedCVRequiredError,
+    ProfileNotFoundError,
+    suggest_target_roles,
+)
 
 router = APIRouter(tags=["profiles"])
 
@@ -217,3 +230,33 @@ async def get_cv_info(name: str, db: AsyncSession = Depends(get_db)) -> CVInfo:
         parsed=parsed,
         skills=skills,
     )
+
+
+@router.post("/{name}/suggest-roles", response_model=TargetRoleSuggestionsResponse)
+async def suggest_profile_roles(
+    name: str,
+    payload: TargetRoleSuggestRequest | None = None,
+    db: AsyncSession = Depends(get_db),
+) -> TargetRoleSuggestionsResponse:
+    """Suggest target job roles from the profile's parsed CV without mutating saved preferences."""
+    requested_languages = payload.languages if payload is not None else None
+    try:
+        return await suggest_target_roles(
+            name,
+            db,
+            requested_languages=requested_languages,
+        )
+    except ProfileNotFoundError as exc:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc))
+    except ParsedCVRequiredError as exc:
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(exc))
+    except LLMParseError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail=f"LLM returned unparseable role suggestions: {exc}",
+        )
+    except Exception as exc:
+        raise HTTPException(
+            status_code=status.HTTP_502_BAD_GATEWAY,
+            detail=f"Could not generate role suggestions: {exc}",
+        )
