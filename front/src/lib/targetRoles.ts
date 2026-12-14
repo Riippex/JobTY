@@ -171,3 +171,28 @@ export function mergeAcceptedRole(
       : role
   );
 }
+
+export function applyRoleSuggestionsResult<
+  TPrefs extends { search_languages?: string[] | null; target_roles?: TargetRole[] },
+>(
+  current: { prefs: TPrefs; cvLanguages: string[] },
+  response: {
+    suggested_roles: TargetRole[];
+    suggested_languages: string[];
+    cv_languages: string[];
+  }
+): {
+  prefs: TPrefs;
+  suggestions: TargetRole[];
+  cvLanguages: string[];
+} {
+  // Generating suggestions MUST NEVER mutate prefs.search_languages or prefs.target_roles
+  return {
+    prefs: current.prefs,
+    suggestions: response.suggested_roles,
+    cvLanguages:
+      response.cv_languages.length > 0
+        ? normalizeLanguageList(response.cv_languages)
+        : current.cvLanguages,
+  };
+}

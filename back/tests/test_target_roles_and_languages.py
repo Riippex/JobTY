@@ -365,7 +365,7 @@ def test_title_relevance_filter_normalizes_formatting_and_rejects_off_target() -
         "Desarrollador Python",
     ]
 
-    # Valid formatting, case, accents, punctuation, gender, and abbreviation variations
+    # Valid formatting, case, accents, punctuation, gender, abbreviation, and product-domain variations
     assert matches_target_role_title("INGENIERO DE IA - REMOTO", approved) is True
     assert matches_target_role_title("Ingeniera de Inteligencia Artificial", approved) is True
     assert matches_target_role_title("Especialista en IA Generativa", approved) is True
@@ -374,10 +374,15 @@ def test_title_relevance_filter_normalizes_formatting_and_rejects_off_target() -
     assert matches_target_role_title("Python Backend Developer (Remote)", approved) is True
     assert matches_target_role_title("Desarrollador Python Senior", approved) is True
     assert matches_target_role_title("Backend Python Senior", approved) is True
+    assert matches_target_role_title("Desarrollador Python para software de facturación", approved) is True
+    assert matches_target_role_title("Ingeniero Backend Python - Plataforma de ventas y facturación", approved) is True
+    assert matches_target_role_title("Ingeniero de IA para servicio al cliente", approved) is True
 
     # Clearly off-target titles (including topic-adjacent non-engineering roles & substring traps!)
     assert matches_target_role_title("Asesor para cursos de Python", approved) is False
     assert matches_target_role_title("Asesor de ventas de soluciones IA", approved) is False
+    assert matches_target_role_title("Especialista en ventas de soluciones IA", approved) is False
+    assert matches_target_role_title("Auxiliar de facturación con Python", approved) is False
     assert matches_target_role_title("Instructor de Python", approved) is False
     assert matches_target_role_title("Reclutador IT - Ingeniero de IA", approved) is False
     assert matches_target_role_title("Soluciones IA", approved) is False
@@ -501,6 +506,102 @@ async def test_computrabajo_429_stops_all_further_requests_immediately() -> None
     assert detail_res.retry_after_seconds == 30
     # 1 search request + ONLY 1 detail request (did NOT fetch details #2 and #3 after 429!)
     assert len(detail_requests) == 2
+
+
+@pytest.mark.asyncio
+async def test_automatic_mode_does_not_apply_after_detail_429_following_successful_vacancy(
+    db_session: AsyncSession,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """If detail #1 succeeds and detail #2 hits HTTP 429, discover() aborts as rate_limited
+    with no partial listings and automatic mode performs ZERO evaluations or submissions.
+    """
+    profile = await create_profile_row(
+        db_session,
+        "auto-429-guard",
+        is_active=True,
+        preferences={
+            "keywords": [],
+            "search_languages": ["es"],
+            "target_roles": [
+                {"title": "Ingeniero de IA", "variants": {"es": "Ingeniero de IA"}}
+            ],
+            "locations": ["Bogotá"],
+            "remote_only": False,
+            "max_applications_per_run": 3,
+            "job_types": ["full-time"],
+        },
+    )
+    await _seed_bilingual_cv(db_session, profile)
+
+    ok_id = "AAAA111122223333"
+    throttled_id = "BBBB444455556666"
+    never_fetched_id = "CCCC777788889999"
+    requested_urls: list[str] = []
+    submitted_urls: list[str] = []
+
+    def _handler(request: httpx.Request) -> httpx.Response:
+        url = str(request.url)
+        requested_urls.append(url)
+        if "/trabajo-de-ingeniero-de-ia-en-bogota" in url:
+            return httpx.Response(
+                200,
+                text=_search_results_html(
+                    [
+                        (f"/ofertas-de-trabajo/oferta-de-trabajo-de-ia-{ok_id}", "Ingeniero de IA 1"),
+                        (f"/ofertas-de-trabajo/oferta-de-trabajo-de-ia-{throttled_id}", "Ingeniero de IA 2"),
+                        (f"/ofertas-de-trabajo/oferta-de-trabajo-de-ia-{never_fetched_id}", "Ingeniero de IA 3"),
+                    ]
+                ),
+            )
+        if ok_id in url:
+            return httpx.Response(200, text=_detail_html(offer_id=ok_id, title="Ingeniero de IA"))
+        if throttled_id in url:
+            return httpx.Response(429, headers={"Retry-After": "60"}, text="Too Many Requests")
+        return httpx.Response(200, text=_detail_html(offer_id=never_fetched_id, title="Ingeniero de IA 3"))
+
+    async def _track_submit(job, *_args, **_kwargs) -> SubmissionResult:
+        submitted_urls.append(job.url)
+        return SubmissionResult(outcome="confirmed", dispatched=True, message="should never run")
+
+    def _build_board(*_args, **_kwargs) -> list[ComputrabajoBoard]:
+        b = ComputrabajoBoard(
+            profile_name="auto-429-guard",
+            country="com.co",
+            transport=httpx.MockTransport(_handler),
+            skip_delays=True,
+        )
+        b.submit_application = _track_submit  # type: ignore[method-assign]
+        return [b]
+
+    fake_llm = FakeLLMProvider(
+        {JobScore: JobScore(score=95, reasons=["Perfect match"], concerns=[], recommendation="apply")}
+    )
+    monkeypatch.setattr(job_scorer, "get_llm_provider", lambda: fake_llm)
+    monkeypatch.setattr(agent_runner, "_build_plugins", _build_board)
+
+    # First verify discover() directly returns rate_limited with empty listings
+    direct_res = await _build_board()[0].discover(
+        keywords=["Ingeniero de IA"],
+        locations=["Bogotá"],
+        remote_only=False,
+        max_results=5,
+    )
+    assert direct_res.status == "rate_limited"
+    assert direct_res.retry_after_seconds == 60
+    assert direct_res.listings == []
+    assert not any(never_fetched_id in u for u in requested_urls)
+
+    # Now verify automatic mode does NOT evaluate or submit vac1 after the 429
+    requested_urls.clear()
+    await agent_runner.start_agent(
+        "auto-429-guard",
+        mode="automatic",
+        overrides=RunPolicyOverrides(sources=["computrabajo"], max_applications=3),
+    )
+    assert submitted_urls == []
+    assert fake_llm.calls == []
+    assert not any(never_fetched_id in u for u in requested_urls)
 
 
 # ---------------------------------------------------------------------------

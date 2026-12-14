@@ -2,6 +2,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 
 import {
+  applyRoleSuggestionsResult,
   formatLanguageLabel,
   mergeAcceptedRole,
   normalizeLanguageCode,
@@ -102,4 +103,32 @@ test("normalizeLanguageList deduplicates and formatLanguageLabel returns readabl
   assert.equal(formatLanguageLabel("es"), "Español (es)");
   assert.equal(formatLanguageLabel("en"), "English (en)");
   assert.equal(formatLanguageLabel("jp"), "JP");
+});
+
+test("applyRoleSuggestionsResult never re-enables disabled search_languages when suggestions arrive", () => {
+  const currentPrefs = {
+    search_languages: [],
+    target_roles: [
+      { title: "Ingeniero de IA", variants: { es: "Ingeniero de IA", en: "AI Engineer" } },
+    ],
+  };
+
+  const next = applyRoleSuggestionsResult(
+    { prefs: currentPrefs, cvLanguages: [] },
+    {
+      suggested_roles: [
+        {
+          title: "Desarrollador Backend Python",
+          variants: { es: "Desarrollador Backend Python", en: "Python Backend Developer" },
+        },
+      ],
+      suggested_languages: ["es", "en"],
+      cv_languages: ["es", "en"],
+    }
+  );
+
+  assert.deepEqual(next.prefs.search_languages, []);
+  assert.equal(next.prefs, currentPrefs);
+  assert.equal(next.suggestions.length, 1);
+  assert.deepEqual(next.cvLanguages, ["es", "en"]);
 });

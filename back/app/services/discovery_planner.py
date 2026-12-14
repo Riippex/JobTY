@@ -165,29 +165,19 @@ _ROLE_STOPWORDS: frozenset[str] = frozenset(
     }
 )
 
-_CONFLICTING_ROLE_FAMILIES: dict[str, frozenset[str]] = {
+# Occupation head nouns that denote a non-technical job title (e.g. Asesor, Vendedor,
+# Instructor, Reclutador, Auxiliar) — distinct from business/product domain nouns like
+# "facturación" in "Desarrollador Python para software de facturación".
+_CONFLICTING_OCCUPATION_HEADS: dict[str, frozenset[str]] = {
     "sales_commercial": frozenset(
         {
             "asesor",
             "advisor",
             "vendedor",
-            "venta",
-            "ventas",
-            "sales",
-            "comercial",
-            "commercial",
             "ejecutivo",
             "executive",
             "representante",
             "representative",
-            "account",
-            "telemercadeo",
-            "telemarketing",
-            "call",
-            "center",
-            "bpo",
-            "preventa",
-            "presales",
             "promotor",
             "impulsador",
             "mercaderista",
@@ -195,6 +185,8 @@ _CONFLICTING_ROLE_FAMILIES: dict[str, frozenset[str]] = {
             "captador",
             "bdr",
             "sdr",
+            "teleoperador",
+            "agente",
         }
     ),
     "teaching_training": frozenset(
@@ -210,6 +202,69 @@ _CONFLICTING_ROLE_FAMILIES: dict[str, frozenset[str]] = {
             "capacitador",
             "facilitador",
             "formador",
+        }
+    ),
+    "recruiting_hr": frozenset(
+        {
+            "reclutador",
+            "recruiter",
+            "headhunter",
+            "selector",
+        }
+    ),
+    "admin_clerical": frozenset(
+        {
+            "auxiliar",
+            "asistente",
+            "assistant",
+            "secretario",
+            "recepcionista",
+            "contador",
+            "conductor",
+            "mensajero",
+            "operario",
+            "operador",
+            "mesero",
+            "cocinero",
+            "cajero",
+            "bodeguero",
+            "despachador",
+        }
+    ),
+    "marketing_content": frozenset(
+        {
+            "copywriter",
+            "redactor",
+            "creador",
+            "trafficker",
+            "community",
+        }
+    ),
+}
+
+# Department / business-domain modifiers that veto ambiguous generic titles
+# (e.g. "Especialista en ventas de IA", "Consultor comercial de Python")
+# when no explicit engineering builder head (e.g. "Desarrollador", "Ingeniero") is present.
+_CONFLICTING_DOMAIN_MODIFIERS: dict[str, frozenset[str]] = {
+    "sales_commercial": frozenset(
+        {
+            "venta",
+            "ventas",
+            "sales",
+            "comercial",
+            "commercial",
+            "account",
+            "telemercadeo",
+            "telemarketing",
+            "call",
+            "center",
+            "bpo",
+            "preventa",
+            "presales",
+        }
+    ),
+    "teaching_training": frozenset(
+        {
             "curso",
             "cursos",
             "academia",
@@ -222,8 +277,6 @@ _CONFLICTING_ROLE_FAMILIES: dict[str, frozenset[str]] = {
     ),
     "recruiting_hr": frozenset(
         {
-            "reclutador",
-            "recruiter",
             "recruiting",
             "seleccion",
             "talento",
@@ -235,25 +288,13 @@ _CONFLICTING_ROLE_FAMILIES: dict[str, frozenset[str]] = {
     ),
     "admin_clerical": frozenset(
         {
-            "auxiliar",
-            "asistente",
-            "assistant",
-            "secretario",
-            "recepcionista",
             "administrativo",
             "contable",
-            "contador",
             "facturacion",
             "cartera",
             "bodega",
             "logistica",
-            "conductor",
-            "mensajero",
-            "operario",
-            "operador",
-            "mesero",
             "cocina",
-            "cajero",
         }
     ),
     "support_helpdesk": frozenset(
@@ -272,20 +313,38 @@ _CONFLICTING_ROLE_FAMILIES: dict[str, frozenset[str]] = {
         {
             "marketing",
             "mercadeo",
-            "community",
             "contenido",
             "content",
-            "copywriter",
-            "redactor",
-            "creador",
             "seo",
             "sem",
             "pauta",
-            "trafficker",
             "publicidad",
         }
     ),
 }
+
+_CONFLICTING_ROLE_FAMILIES: dict[str, frozenset[str]] = {
+    fam: _CONFLICTING_OCCUPATION_HEADS.get(fam, frozenset())
+    | _CONFLICTING_DOMAIN_MODIFIERS.get(fam, frozenset())
+    for fam in set(_CONFLICTING_OCCUPATION_HEADS) | set(_CONFLICTING_DOMAIN_MODIFIERS)
+}
+
+_EXPLICIT_ENGINEERING_HEADS: frozenset[str] = frozenset(
+    {
+        "ingeniero",
+        "engineer",
+        "desarrollador",
+        "developer",
+        "dev",
+        "programador",
+        "programmer",
+        "arquitecto",
+        "architect",
+        "devops",
+        "sre",
+        "coder",
+    }
+)
 
 _CORE_ROLE_FAMILIES: dict[str, frozenset[str]] = {
     "engineering": frozenset(
@@ -651,16 +710,29 @@ def _detect_role_families(token_set: set[str]) -> set[str]:
     return {fam for fam, toks in _ALL_ROLE_FAMILIES.items() if token_set & toks}
 
 
+def _detect_conflicting_heads(token_set: set[str]) -> set[str]:
+    return {fam for fam, toks in _CONFLICTING_OCCUPATION_HEADS.items() if token_set & toks}
+
+
 def _detect_conflicting_families(token_set: set[str]) -> set[str]:
     return {fam for fam, toks in _CONFLICTING_ROLE_FAMILIES.items() if token_set & toks}
 
 
 def _role_type_matches(term_token_set: set[str], title_token_set: set[str]) -> bool:
-    """Verify the job title belongs to a compatible role family (not sales/courses/admin for dev roles)."""
-    title_conflicts = _detect_conflicting_families(title_token_set)
+    """Verify the job title belongs to a compatible role family.
+
+    Non-target occupation heads (e.g. ``Asesor``, ``Vendedor``, ``Instructor``,
+    ``Reclutador``, ``Auxiliar``) always veto a match. Business/product domain
+    nouns (e.g. ``facturación`` in ``Desarrollador Python para software de
+    facturación``) do NOT veto titles that carry an explicit engineering builder
+    head (``Desarrollador``, ``Ingeniero``, ``Developer``, ``Engineer``, etc.),
+    but still veto ambiguous specialist titles (e.g. ``Especialista en ventas de IA``).
+    """
     term_conflicts = _detect_conflicting_families(term_token_set)
-    # Any conflicting non-target family (e.g. sales/advisor, courses/teacher, recruiter) vetoes the match
-    if title_conflicts - term_conflicts:
+
+    # 1. Explicit conflicting occupation heads always veto unless target asks for that family
+    title_head_conflicts = _detect_conflicting_heads(title_token_set)
+    if title_head_conflicts - term_conflicts:
         return False
 
     term_families = _detect_role_families(term_token_set)
@@ -670,6 +742,14 @@ def _role_type_matches(term_token_set: set[str], title_token_set: set[str]) -> b
     title_families = _detect_role_families(title_token_set)
     if not title_families:
         return False
+
+    # 2. Domain/department modifiers (ventas, cursos, facturación, etc.) veto titles
+    #    that lack an explicit engineering builder head when targeting engineering roles
+    has_explicit_eng_head = bool(title_token_set & _EXPLICIT_ENGINEERING_HEADS)
+    if not has_explicit_eng_head:
+        title_domain_conflicts = _detect_conflicting_families(title_token_set)
+        if title_domain_conflicts - term_conflicts:
+            return False
 
     allowed_families: set[str] = set()
     for fam in term_families:

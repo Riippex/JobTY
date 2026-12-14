@@ -464,24 +464,43 @@ class ComputrabajoBoard(BaseJobBoard):
                     try:
                         d_resp = await client.get(job_url)
                         if d_resp.status_code == 429:
-                            detail_failure_kinds.append("rate_limited")
-                            detail_errors.append(f"{job_url}: HTTP 429 rate limited")
                             ra = d_resp.headers.get("Retry-After")
                             if ra and ra.isdigit():
                                 retry_after_seconds = int(ra)
-                            break
+                            return DiscoveryResult(
+                                source=self.source_id,
+                                status="rate_limited",
+                                fetched_at=now_iso,
+                                total_fetched=len(deduped_urls),
+                                matched_count=0,
+                                queries_run=queries_run,
+                                message=f"{job_url}: HTTP 429 rate limited",
+                                retry_after_seconds=retry_after_seconds,
+                            )
                         if d_resp.status_code in (401, 403):
-                            detail_failure_kinds.append("blocked")
-                            detail_errors.append(f"{job_url}: HTTP {d_resp.status_code} blocked")
-                            break
+                            return DiscoveryResult(
+                                source=self.source_id,
+                                status="blocked",
+                                fetched_at=now_iso,
+                                total_fetched=len(deduped_urls),
+                                matched_count=0,
+                                queries_run=queries_run,
+                                message=f"{job_url}: HTTP {d_resp.status_code} blocked",
+                            )
                         if d_resp.status_code >= 400:
                             detail_failure_kinds.append("network_error")
                             detail_errors.append(f"{job_url}: HTTP {d_resp.status_code}")
                             continue
                         if detect_captcha(d_resp.text):
-                            detail_failure_kinds.append("blocked")
-                            detail_errors.append(f"{job_url}: CAPTCHA detected")
-                            break
+                            return DiscoveryResult(
+                                source=self.source_id,
+                                status="blocked",
+                                fetched_at=now_iso,
+                                total_fetched=len(deduped_urls),
+                                matched_count=0,
+                                queries_run=queries_run,
+                                message=f"{job_url}: CAPTCHA detected",
+                            )
                         if detect_session_state(d_resp.text, str(d_resp.url)) == "expired":
                             detail_failure_kinds.append("auth_required")
                             detail_errors.append(f"{job_url}: login wall / session expired")

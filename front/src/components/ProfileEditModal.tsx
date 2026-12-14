@@ -12,6 +12,7 @@ import {
 } from "@/lib/api";
 import {
   COMMON_SEARCH_LANGUAGES,
+  applyRoleSuggestionsResult,
   formatLanguageLabel,
   mergeAcceptedRole,
   normalizeLanguageCode,
@@ -338,14 +339,10 @@ function PreferencesTab({
         profileName,
         activeLanguages.length > 0 ? activeLanguages : undefined
       );
-      setSuggestions(response.suggested_roles);
-      if (response.cv_languages.length > 0) {
-        setCvLanguages(response.cv_languages);
-      }
-      if (activeLanguages.length === 0 && response.suggested_languages.length > 0) {
-        setSearchLanguages(response.suggested_languages);
-      }
-      if (response.suggested_roles.length === 0) {
+      const next = applyRoleSuggestionsResult({ prefs, cvLanguages }, response);
+      setSuggestions(next.suggestions);
+      setCvLanguages(next.cvLanguages);
+      if (next.suggestions.length === 0) {
         setSuggestError("The model did not return any role suggestions. You can still add roles manually.");
       }
     } catch (err) {
